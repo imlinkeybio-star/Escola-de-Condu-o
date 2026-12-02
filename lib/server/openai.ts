@@ -262,7 +262,7 @@ async function callOpenAIChatCompletions(params: {
     };
 
     if (supportsTemperature(params.model)) {
-      bodyPayload.temperature = 0.85;
+      bodyPayload.temperature = 1;
     }
 
     const response = await fetch(`${params.baseUrl}/chat/completions`, {
@@ -475,7 +475,7 @@ export async function callOpenAITextCompletion(params: {
       bodyPayload.response_format = { type: 'json_object' };
     }
     if (supportsTemperature(model)) {
-      bodyPayload.temperature = 0.7;
+      bodyPayload.temperature = 1;
     }
 
     const res = await fetch(`${baseUrl}/chat/completions`, {
