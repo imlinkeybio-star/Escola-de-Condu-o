@@ -835,7 +835,7 @@ export default function AdminPage() {
                         </div>
                         {createdMs > 0 && (
                           <span className="text-[11px] text-slate-400 font-mono-tabular">
-                            {formatDateLocale(language, new Date(createdMs))}
+                            {formatDateLocale(language, createdMs)}
                           </span>
                         )}
                       </div>
