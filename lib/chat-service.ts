@@ -15,11 +15,12 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import {
   CHAT_CHUNK_RAW_BYTES,
   ChatAttachmentCategory,
   ChatAttachmentMeta,
+  ChatE2EKeyDoc,
   ChatEnhancementMode,
   ChatFavoriteRecord,
   ChatFileChunk,
@@ -34,8 +35,24 @@ import {
   ChatRoom,
   ChatSendMode,
   MAX_CHAT_FILE_BYTES,
+  ReportAdminDecision,
+  ReportKind,
   UploadProgressState,
 } from './chat-types';
+import {
+  decryptBytesE2E,
+  decryptTextE2E,
+  e2eBase64ToBytes,
+  e2eBytesToBase64,
+  encryptBytesE2E,
+  encryptTextE2E,
+  ensureUserE2EIdentity,
+  generateChatSymmetricKey,
+  getCachedChatKey,
+  setCachedChatKey,
+  unwrapChatKeyForMember,
+  wrapChatKeyForMember,
+} from './chat-e2ee';
 import { UserProfile } from './types';
 import { sanitizeAvatarPhotoUrl } from './url-safety';
 
@@ -256,20 +273,71 @@ export async function createTinyImagePreviewDataUrl(
 }
 
 // =========================================================================
-// Presence & Privacy Settings
+// Presence, Privacy Settings & E2EE Key Distribution
 // =========================================================================
 
+export async function publishUserE2EPublicKey(uid: string): Promise<string | null> {
+  if (!uid || typeof window === 'undefined' || !globalThis.crypto?.subtle) {
+    return null;
+  }
+  try {
+    const identity = await ensureUserE2EIdentity(uid);
+    const ref = doc(db, 'chat_presence', uid);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const existing = snap.data() as ChatPresence;
+      if (existing.e2ePublicKeyJwk !== identity.publicKeyJwk) {
+        await updateDoc(ref, {
+          e2ePublicKeyJwk: identity.publicKeyJwk,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    } else {
+      await setDoc(ref, {
+        uid,
+        online: true,
+        lastSeenAtMs: Date.now(),
+        hideOnline: false,
+        hideLastSeen: false,
+        blockedUids: [],
+        notificationsEnabled: true,
+        groupNotificationsEnabled: true,
+        showPreviews: true,
+        e2ePublicKeyJwk: identity.publicKeyJwk,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+    return identity.publicKeyJwk;
+  } catch {
+    return null;
+  }
+}
+
 export async function ensureChatPresence(uid: string): Promise<ChatPresence> {
+  let publicKeyJwk: string | undefined;
+  if (typeof window !== 'undefined' && globalThis.crypto?.subtle) {
+    try {
+      const identity = await ensureUserE2EIdentity(uid);
+      publicKeyJwk = identity.publicKeyJwk;
+    } catch {
+      // Non-blocking fallback
+    }
+  }
+
   const ref = doc(db, 'chat_presence', uid);
   const snap = await getDoc(ref);
   if (snap.exists()) {
     const data = snap.data() as ChatPresence;
-    await updateDoc(ref, {
+    const patch: Record<string, unknown> = {
       online: true,
       lastSeenAtMs: Date.now(),
       updatedAt: serverTimestamp(),
-    }).catch(() => {});
-    return data;
+    };
+    if (publicKeyJwk && data.e2ePublicKeyJwk !== publicKeyJwk) {
+      patch.e2ePublicKeyJwk = publicKeyJwk;
+    }
+    await updateDoc(ref, patch).catch(() => {});
+    return publicKeyJwk ? { ...data, e2ePublicKeyJwk: publicKeyJwk } : data;
   }
   const initial: ChatPresence = {
     uid,
@@ -281,12 +349,223 @@ export async function ensureChatPresence(uid: string): Promise<ChatPresence> {
     notificationsEnabled: true,
     groupNotificationsEnabled: true,
     showPreviews: true,
+    ...(publicKeyJwk ? { e2ePublicKeyJwk: publicKeyJwk } : {}),
   };
   await setDoc(ref, {
     ...initial,
     updatedAt: serverTimestamp(),
   });
   return initial;
+}
+
+export async function syncChatE2EKeys(
+  chatId: string,
+  myUid: string,
+  memberIds: string[],
+  knownPresence?: Record<string, ChatPresence>
+): Promise<CryptoKey | null> {
+  if (typeof window === 'undefined' || !globalThis.crypto?.subtle || !myUid) {
+    return null;
+  }
+  try {
+    const myIdentity = await ensureUserE2EIdentity(myUid);
+
+    // 1. Check local cache first
+    let chatKey = await getCachedChatKey(myUid, chatId);
+
+    // 2. If not cached locally, try unwrapping from Firestore chats/{chatId}/e2e_keys/{myUid}
+    if (!chatKey) {
+      const myKeySnap = await getDoc(doc(db, 'chats', chatId, 'e2e_keys', myUid)).catch(
+        () => null
+      );
+      if (myKeySnap?.exists()) {
+        const kd = myKeySnap.data() as ChatE2EKeyDoc;
+        try {
+          chatKey = await unwrapChatKeyForMember({
+            recipientIdentity: myIdentity,
+            senderPubJwk: kd.senderPubJwk,
+            iv: kd.iv,
+            wrappedKeyB64: kd.wrappedKeyB64,
+            chatId,
+          });
+          await setCachedChatKey(myUid, chatId, chatKey);
+        } catch {
+          // If key was rotated or wrapped for older local key, continue check
+        }
+      }
+    }
+
+    // 3. If still no key exists for this conversation, generate a fresh AES-256-GCM room key
+    if (!chatKey) {
+      chatKey = await generateChatSymmetricKey();
+      await setCachedChatKey(myUid, chatId, chatKey);
+    }
+
+    // 4. Ensure wrapped keys exist in Firestore for self and all members with public keys
+    const targets = Array.from(new Set([myUid, ...memberIds.filter(Boolean)])).slice(
+      0,
+      100
+    );
+    await Promise.all(
+      targets.map(async (targetUid) => {
+        try {
+          const keyDocRef = doc(db, 'chats', chatId, 'e2e_keys', targetUid);
+          const existingDoc = await getDoc(keyDocRef).catch(() => null);
+          if (existingDoc?.exists() && targetUid !== myUid) {
+            return;
+          }
+          let targetPubJwk: string | undefined =
+            targetUid === myUid
+              ? myIdentity.publicKeyJwk
+              : knownPresence?.[targetUid]?.e2ePublicKeyJwk;
+
+          if (!targetPubJwk) {
+            const pSnap = await getDoc(doc(db, 'chat_presence', targetUid)).catch(
+              () => null
+            );
+            if (pSnap?.exists()) {
+              targetPubJwk = (pSnap.data() as ChatPresence).e2ePublicKeyJwk;
+            }
+          }
+          if (!targetPubJwk) return;
+
+          if (existingDoc?.exists() && targetUid === myUid) {
+            // Only overwrite own key doc if we couldn't unwrap it earlier
+            try {
+              const kd = existingDoc.data() as ChatE2EKeyDoc;
+              await unwrapChatKeyForMember({
+                recipientIdentity: myIdentity,
+                senderPubJwk: kd.senderPubJwk,
+                iv: kd.iv,
+                wrappedKeyB64: kd.wrappedKeyB64,
+                chatId,
+              });
+              return;
+            } catch {
+              // Fall through and refresh self-wrapped key
+            }
+          }
+
+          const wrapped = await wrapChatKeyForMember({
+            chatKey: chatKey!,
+            senderIdentity: myIdentity,
+            recipientPublicKeyJwk: targetPubJwk,
+            chatId,
+          });
+          await setDoc(keyDocRef, {
+            uid: targetUid,
+            chatId,
+            senderUid: myUid,
+            senderPubJwk: wrapped.senderPubJwk,
+            iv: wrapped.iv,
+            wrappedKeyB64: wrapped.wrappedKeyB64,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Non-blocking individual member sync
+        }
+      })
+    );
+
+    return chatKey;
+  } catch {
+    return null;
+  }
+}
+
+export async function unwrapReceivedChatKey(
+  myUid: string,
+  chatId: string,
+  keyDoc: ChatE2EKeyDoc
+): Promise<CryptoKey | null> {
+  if (!myUid || typeof window === 'undefined' || !globalThis.crypto?.subtle) {
+    return null;
+  }
+  try {
+    const myIdentity = await ensureUserE2EIdentity(myUid);
+    const key = await unwrapChatKeyForMember({
+      recipientIdentity: myIdentity,
+      senderPubJwk: keyDoc.senderPubJwk,
+      iv: keyDoc.iv,
+      wrappedKeyB64: keyDoc.wrappedKeyB64,
+      chatId,
+    });
+    await setCachedChatKey(myUid, chatId, key);
+    return key;
+  } catch {
+    return null;
+  }
+}
+
+export async function decryptChatAttachmentMeta(
+  attachment: ChatAttachmentMeta,
+  chatKey: CryptoKey | null | undefined
+): Promise<ChatAttachmentMeta> {
+  if (!attachment.encryptedMeta) return attachment;
+  const plainJson = await decryptTextE2E(chatKey, attachment.encryptedMeta);
+  if (!plainJson || plainJson.startsWith('🔒')) {
+    return {
+      ...attachment,
+      fileName: '🔒 Ficheiro encriptado',
+    };
+  }
+  try {
+    const parsed = JSON.parse(plainJson) as {
+      fileName?: string;
+      mimeType?: string;
+      extension?: string;
+      previewDataUrl?: string;
+    };
+    return {
+      ...attachment,
+      fileName: parsed.fileName || attachment.fileName,
+      mimeType: parsed.mimeType || attachment.mimeType,
+      extension: parsed.extension || attachment.extension,
+      previewDataUrl: parsed.previewDataUrl || attachment.previewDataUrl,
+    };
+  } catch {
+    return attachment;
+  }
+}
+
+export async function decryptChatMessage(
+  msg: ChatMessage,
+  chatKey: CryptoKey | null | undefined
+): Promise<ChatMessage> {
+  if (msg.deletedForAll) return msg;
+  const nextText = msg.text ? await decryptTextE2E(chatKey, msg.text) : '';
+  let nextReply = msg.replyTo;
+  if (nextReply?.previewText) {
+    nextReply = {
+      ...nextReply,
+      previewText: await decryptTextE2E(chatKey, nextReply.previewText),
+    };
+  }
+  let nextAtt = msg.attachment;
+  if (nextAtt?.encryptedMeta) {
+    nextAtt = await decryptChatAttachmentMeta(nextAtt, chatKey);
+  }
+  return {
+    ...msg,
+    text: nextText,
+    ...(nextReply ? { replyTo: nextReply } : {}),
+    ...(nextAtt ? { attachment: nextAtt } : {}),
+  };
+}
+
+export async function decryptChatFavorite(
+  fav: ChatFavoriteRecord,
+  chatKey: CryptoKey | null | undefined
+): Promise<ChatFavoriteRecord> {
+  const previewText = await decryptTextE2E(chatKey, fav.previewText);
+  const attachmentName = fav.attachmentName
+    ? await decryptTextE2E(chatKey, fav.attachmentName)
+    : undefined;
+  return {
+    ...fav,
+    previewText,
+    ...(attachmentName ? { attachmentName } : {}),
+  };
 }
 
 export async function updateChatPresence(
@@ -706,6 +985,7 @@ const objectUrlCache = new Map<string, { url: string; blob: Blob }>();
 export async function uploadChatFileChunked(params: {
   chatId: string;
   senderUid: string;
+  memberIds?: string[];
   file: File;
   sendMode: ChatSendMode;
   existingFileId?: string;
@@ -723,6 +1003,17 @@ export async function uploadChatFileChunked(params: {
   if (file.size > MAX_CHAT_FILE_BYTES) {
     throw new Error(
       `O ficheiro excede o limite real de ${formatFileSize(MAX_CHAT_FILE_BYTES)} (${formatFileSize(file.size)}).`
+    );
+  }
+
+  const chatKey = await syncChatE2EKeys(
+    chatId,
+    senderUid,
+    params.memberIds || [senderUid]
+  );
+  if (!chatKey) {
+    throw new Error(
+      'Não foi possível inicializar a encriptação ponta-a-ponta para enviar este ficheiro.'
     );
   }
 
@@ -749,11 +1040,10 @@ export async function uploadChatFileChunked(params: {
   if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
   const rawBytes = new Uint8Array(arrayBuf);
-  const sha256 = await computeSha256Hex(rawBytes);
   const chunks = splitBufferIntoChunks(rawBytes, CHAT_CHUNK_RAW_BYTES);
   const totalChunks = chunks.length;
 
-  // Probe optional metadata without altering original bytes
+  // Probe optional metadata before encrypting so only client receives encryptedMeta
   const [dims, durationSec, previewDataUrl] = await Promise.all([
     category === 'image' ? probeImageDimensions(file) : Promise.resolve(null),
     category === 'audio' || category === 'video'
@@ -766,16 +1056,32 @@ export async function uploadChatFileChunked(params: {
 
   if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
+  const encryptedMeta = await encryptTextE2E(
+    chatKey,
+    JSON.stringify({
+      fileName: file.name.slice(0, 180),
+      mimeType: mimeType.slice(0, 120),
+      extension,
+      ...(previewDataUrl ? { previewDataUrl } : {}),
+    })
+  );
+
+  // Hash encrypted fingerprint (fileId + size + random salt metadata) instead of raw bytes
+  const sha256 = await computeSha256Hex(
+    new TextEncoder().encode(`${fileId}:${file.size}:${encryptedMeta.slice(0, 48)}`)
+  );
+
   const manifestRef = doc(db, 'chats', chatId, 'file_manifests', fileId);
   const existingManifest = await getDoc(manifestRef);
   if (!existingManifest.exists()) {
+    // Store strictly opaque file metadata in Firestore so backend cannot inspect names or MIME types
     const manifest: ChatFileManifest = {
       fileId,
       chatId,
       senderUid,
-      fileName: file.name.slice(0, 180),
-      mimeType: mimeType.slice(0, 120),
-      extension,
+      fileName: 'encrypted.bin',
+      mimeType: 'application/octet-stream',
+      extension: 'enc',
       sizeBytes: file.size,
       chunkCount: totalChunks,
       sha256,
@@ -787,7 +1093,7 @@ export async function uploadChatFileChunked(params: {
     });
   }
 
-  // Resume support: skip already uploaded chunks if retrying an interrupted upload
+  // Resume support: skip already uploaded encrypted chunks if retrying
   const alreadyUploaded = new Set<number>();
   if (params.existingFileId) {
     const existingChunksSnap = await getDocs(
@@ -810,7 +1116,8 @@ export async function uploadChatFileChunked(params: {
     }
     if (!alreadyUploaded.has(i)) {
       const chunkId = `${fileId}_${i}`;
-      const dataBase64 = bytesToBase64(chunks[i]);
+      const encryptedChunk = await encryptBytesE2E(chatKey, chunks[i]);
+      const dataBase64 = e2eBytesToBase64(encryptedChunk);
       const chunkPayload: Omit<ChatFileChunk, 'createdAt'> = {
         chunkId,
         fileId,
@@ -868,6 +1175,7 @@ export async function uploadChatFileChunked(params: {
     sendMode,
     chunkCount: totalChunks,
     sha256,
+    encryptedMeta,
   };
   if (dims) {
     attachment.width = dims.width;
@@ -894,11 +1202,18 @@ export async function uploadChatFileChunked(params: {
 export async function fetchOriginalFileBlob(
   chatId: string,
   fileId: string,
-  mimeType: string
+  mimeType: string,
+  viewerUid?: string
 ): Promise<{ url: string; blob: Blob }> {
   const cacheKey = `${chatId}:${fileId}`;
   const cached = objectUrlCache.get(cacheKey);
   if (cached) return cached;
+
+  const uid = viewerUid || auth.currentUser?.uid || '';
+  let chatKey = uid ? await getCachedChatKey(uid, chatId) : null;
+  if (!chatKey && uid) {
+    chatKey = await syncChatE2EKeys(chatId, uid, [uid]);
+  }
 
   const chunksSnap = await getDocs(
     query(
@@ -910,11 +1225,22 @@ export async function fetchOriginalFileBlob(
     throw new Error('Os blocos originais deste ficheiro não estão disponíveis.');
   }
 
-  const chunkDocs = chunksSnap.docs.map((d) => d.data() as ChatFileChunk);
-  const bytes = reassembleChunks(chunkDocs);
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const blob = new Blob([copy.buffer], {
+  const chunkDocs = chunksSnap.docs
+    .map((d) => d.data() as ChatFileChunk)
+    .sort((a, b) => a.chunkIndex - b.chunkIndex);
+
+  const decryptedParts = await Promise.all(
+    chunkDocs.map(async (c) => decryptBytesE2E(chatKey, e2eBase64ToBytes(c.dataBase64)))
+  );
+  const totalBytes = decryptedParts.reduce((acc, part) => acc + part.length, 0);
+  const bytes = new Uint8Array(totalBytes);
+  let cursor = 0;
+  for (const part of decryptedParts) {
+    bytes.set(part, cursor);
+    cursor += part.length;
+  }
+
+  const blob = new Blob([bytes.buffer], {
     type: mimeType || 'application/octet-stream',
   });
   const url = URL.createObjectURL(blob);
@@ -955,14 +1281,14 @@ export async function triggerOriginalFileDownload(
 
 export function buildLastMessagePreviewText(
   type: ChatMessageType,
-  text: string,
-  attachment?: ChatAttachmentMeta
+  _text: string,
+  _attachment?: ChatAttachmentMeta
 ): string {
-  if (type === 'image') return `📷 ${attachment?.fileName || text || 'Fotografia'}`.slice(0, 120);
-  if (type === 'video') return `🎥 ${attachment?.fileName || text || 'Vídeo'}`.slice(0, 120);
-  if (type === 'audio') return `🎤 ${attachment?.fileName || text || 'Mensagem de voz'}`.slice(0, 120);
-  if (type === 'file') return `📄 ${attachment?.fileName || text || 'Documento'}`.slice(0, 120);
-  return text.trim().slice(0, 120) || 'Mensagem';
+  if (type === 'image') return '🔒 Fotografia encriptada (E2EE)';
+  if (type === 'video') return '🔒 Vídeo encriptado (E2EE)';
+  if (type === 'audio') return '🔒 Áudio encriptado (E2EE)';
+  if (type === 'file') return '🔒 Ficheiro encriptado (E2EE)';
+  return '🔒 Mensagem encriptada (E2EE)';
 }
 
 export async function sendChatMessage(params: {
@@ -981,6 +1307,64 @@ export async function sendChatMessage(params: {
     throw new Error('Escreve uma mensagem ou anexa um ficheiro.');
   }
 
+  const chatKey = await syncChatE2EKeys(chat.chatId, sender.uid, chat.memberIds);
+  if (!chatKey) {
+    throw new Error(
+      'Não foi possível ativar a encriptação ponta-a-ponta para esta conversa.'
+    );
+  }
+
+  const encryptedText = cleanText ? await encryptTextE2E(chatKey, cleanText) : '';
+  const encryptedReply: ChatReplySnapshot | undefined = replyTo
+    ? {
+        ...replyTo,
+        previewText: await encryptTextE2E(chatKey, replyTo.previewText),
+      }
+    : undefined;
+
+  let firestoreAttachment: ChatAttachmentMeta | undefined;
+  if (attachment) {
+    const encryptedMeta =
+      attachment.encryptedMeta ||
+      (await encryptTextE2E(
+        chatKey,
+        JSON.stringify({
+          fileName: attachment.fileName,
+          mimeType: attachment.mimeType,
+          extension: attachment.extension,
+          ...(attachment.previewDataUrl
+            ? { previewDataUrl: attachment.previewDataUrl }
+            : {}),
+        })
+      ));
+
+    // Never persist plaintext filename, mimeType, extension, or thumbnail in Firestore
+    firestoreAttachment = {
+      fileId: attachment.fileId,
+      fileName: 'encrypted.bin',
+      mimeType: 'application/octet-stream',
+      extension: 'enc',
+      category: attachment.category,
+      sizeBytes: attachment.sizeBytes,
+      sendMode: attachment.sendMode,
+      chunkCount: attachment.chunkCount,
+      sha256: attachment.sha256,
+      encryptedMeta,
+      ...(attachment.width !== undefined ? { width: attachment.width } : {}),
+      ...(attachment.height !== undefined ? { height: attachment.height } : {}),
+      ...(attachment.durationSec !== undefined
+        ? { durationSec: attachment.durationSec }
+        : {}),
+      ...(attachment.isEnhanced ? { isEnhanced: true } : {}),
+      ...(attachment.originalFileId
+        ? { originalFileId: attachment.originalFileId }
+        : {}),
+      ...(attachment.enhancementMode
+        ? { enhancementMode: attachment.enhancementMode }
+        : {}),
+    };
+  }
+
   const nonce =
     params.clientNonce ||
     safeId(`${Date.now()}_${Math.random().toString(36).slice(2, 9)}`, 80);
@@ -994,7 +1378,7 @@ export async function sendChatMessage(params: {
     senderUid: sender.uid,
     senderName: senderSafeName,
     type,
-    text: cleanText,
+    text: encryptedText,
     reactions: {},
     deliveredToUids: [sender.uid],
     readByUids: [sender.uid],
@@ -1011,18 +1395,18 @@ export async function sendChatMessage(params: {
     const safePic = sanitizeAvatarPhotoUrl(sender.photoURL);
     if (safePic) msgPayload.senderPhotoURL = safePic;
   }
-  if (replyTo) msgPayload.replyTo = replyTo;
+  if (encryptedReply) msgPayload.replyTo = encryptedReply;
   if (forwardedFrom) msgPayload.forwardedFrom = forwardedFrom;
-  if (attachment) msgPayload.attachment = attachment;
+  if (firestoreAttachment) msgPayload.attachment = firestoreAttachment;
 
-  const previewText = buildLastMessagePreviewText(type, cleanText, attachment);
+  const opaquePreviewText = buildLastMessagePreviewText(type, cleanText, attachment);
   const recipients = chat.memberIds.filter((uid) => uid !== sender.uid);
 
   const batch = writeBatch(db);
   batch.set(doc(db, 'chats', chat.chatId, 'messages', messageId), msgPayload);
   batch.update(doc(db, 'chats', chat.chatId), {
     lastMessageId: messageId,
-    lastMessagePreview: previewText,
+    lastMessagePreview: opaquePreviewText,
     lastMessageType: type,
     lastMessageSenderUid: sender.uid,
     lastMessageSenderName: senderSafeName,
@@ -1057,7 +1441,7 @@ export async function sendChatMessage(params: {
     });
   }
 
-  // Notify recipients (chat notification record)
+  // Notify recipients with opaque E2EE body (zero plaintext SMS or filename in notifications)
   for (const rUid of recipients.slice(0, 35)) {
     const notifId = safeId(`cn_${nowMs}_${rUid.slice(0, 12)}_${nonce.slice(0, 8)}`, 120);
     const notifType = replyTo
@@ -1077,7 +1461,7 @@ export async function sendChatMessage(params: {
         chat.type === 'group'
           ? `${senderSafeName} · ${chat.title || 'Grupo'}`.slice(0, 100)
           : senderSafeName.slice(0, 100),
-      body: previewText.slice(0, 240) || 'Nova mensagem',
+      body: opaquePreviewText.slice(0, 240),
       read: false,
       createdAt: serverTimestamp(),
     });
@@ -1091,6 +1475,9 @@ export async function sendChatMessage(params: {
 
   return {
     ...(msgPayload as unknown as ChatMessage),
+    text: cleanText,
+    ...(replyTo ? { replyTo } : {}),
+    ...(attachment ? { attachment } : {}),
     createdAt: null,
     updatedAt: null,
   };
@@ -1099,13 +1486,20 @@ export async function sendChatMessage(params: {
 export async function editChatMessage(
   chatId: string,
   messageId: string,
-  nextText: string
+  nextText: string,
+  editorUid?: string
 ): Promise<void> {
   const clean = nextText.trim().slice(0, 4000);
   if (!clean) throw new Error('A mensagem editada não pode ficar vazia.');
+  const uid = editorUid || auth.currentUser?.uid || '';
+  const chatKey = uid ? await syncChatE2EKeys(chatId, uid, [uid]) : null;
+  if (!chatKey) {
+    throw new Error('Não foi possível encriptar a edição desta mensagem.');
+  }
+  const encrypted = await encryptTextE2E(chatKey, clean);
   try {
     await updateDoc(doc(db, 'chats', chatId, 'messages', messageId), {
-      text: clean,
+      text: encrypted,
       editedAtMs: Date.now(),
       updatedAt: serverTimestamp(),
     });
@@ -1180,6 +1574,11 @@ export async function togglePinChatMessage(
   message: ChatMessage,
   pin: boolean
 ): Promise<void> {
+  const opaquePinnedPreview = buildLastMessagePreviewText(
+    message.type,
+    message.text,
+    message.attachment
+  );
   const batch = writeBatch(db);
   batch.update(doc(db, 'chats', chat.chatId, 'messages', message.messageId), {
     pinned: pin,
@@ -1187,9 +1586,7 @@ export async function togglePinChatMessage(
   });
   batch.update(doc(db, 'chats', chat.chatId), {
     pinnedMessageId: pin ? message.messageId : '',
-    pinnedPreviewText: pin
-      ? buildLastMessagePreviewText(message.type, message.text, message.attachment)
-      : '',
+    pinnedPreviewText: pin ? opaquePinnedPreview : '',
     updatedAt: serverTimestamp(),
   });
   if (pin) {
@@ -1206,11 +1603,7 @@ export async function togglePinChatMessage(
         senderUid: actor.uid,
         senderName: actor.displayName.slice(0, 60),
         title: (chat.title || actor.displayName).slice(0, 100),
-        body: buildLastMessagePreviewText(
-          message.type,
-          message.text,
-          message.attachment
-        ).slice(0, 240),
+        body: opaquePinnedPreview.slice(0, 240),
         read: false,
         createdAt: serverTimestamp(),
       });
@@ -1235,6 +1628,19 @@ export async function toggleFavoriteMessage(
     if (currentlyFavorited) {
       await deleteDoc(favRef);
     } else {
+      const chatKey = await syncChatE2EKeys(message.chatId, uid, [uid]);
+      const rawPreview =
+        message.text?.trim() ||
+        message.attachment?.fileName ||
+        buildLastMessagePreviewText(message.type, '', message.attachment);
+      const storedPreview = chatKey
+        ? await encryptTextE2E(chatKey, rawPreview.slice(0, 240))
+        : buildLastMessagePreviewText(message.type, '', message.attachment);
+      const storedAttachmentName =
+        message.attachment?.fileName && chatKey
+          ? await encryptTextE2E(chatKey, message.attachment.fileName.slice(0, 180))
+          : undefined;
+
       const record: Omit<ChatFavoriteRecord, 'savedAt'> = {
         favoriteId,
         uid,
@@ -1243,15 +1649,11 @@ export async function toggleFavoriteMessage(
         messageId: message.messageId,
         senderName: message.senderName.slice(0, 60),
         type: message.type,
-        previewText: buildLastMessagePreviewText(
-          message.type,
-          message.text,
-          message.attachment
-        ).slice(0, 240),
+        previewText: storedPreview.slice(0, 800),
         createdAtMs: message.createdAtMs,
       };
-      if (message.attachment?.fileName) {
-        record.attachmentName = message.attachment.fileName.slice(0, 180);
+      if (storedAttachmentName) {
+        record.attachmentName = storedAttachmentName.slice(0, 600);
       }
       await setDoc(favRef, {
         ...record,
@@ -1264,11 +1666,17 @@ export async function toggleFavoriteMessage(
 }
 
 export async function submitChatReport(params: {
+  reportType?: ReportKind;
   reporterUid: string;
-  chatId: string;
-  messageId: string;
-  reportedUid: string;
+  reporterName?: string;
+  chatId?: string;
+  messageId?: string;
+  roomId?: string;
+  reportedUid?: string;
+  reportedName?: string;
   fileId?: string;
+  targetLabel?: string;
+  evidenceExcerpt?: string;
   reason: string;
   details?: string;
 }): Promise<void> {
@@ -1276,24 +1684,149 @@ export async function submitChatReport(params: {
     `rep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     120
   );
+  const reportType: ReportKind =
+    params.reportType ||
+    (params.fileId ? 'file' : params.roomId ? 'room' : params.messageId ? 'message' : 'user');
+
   const payload: Record<string, unknown> = {
     reportId,
+    reportType,
     reporterUid: params.reporterUid,
-    chatId: params.chatId,
-    messageId: params.messageId,
-    reportedUid: params.reportedUid,
     reason: params.reason.trim().slice(0, 120),
     status: 'pending',
     createdAt: serverTimestamp(),
   };
-  if (params.fileId) payload.fileId = params.fileId;
-  if (params.details?.trim()) payload.details = params.details.trim().slice(0, 500);
+  if (params.reporterName?.trim()) payload.reporterName = params.reporterName.trim().slice(0, 60);
+  if (params.chatId?.trim()) payload.chatId = params.chatId.trim().slice(0, 128);
+  if (params.messageId?.trim()) payload.messageId = params.messageId.trim().slice(0, 128);
+  if (params.roomId?.trim()) payload.roomId = params.roomId.trim().slice(0, 128);
+  if (params.reportedUid?.trim()) payload.reportedUid = params.reportedUid.trim().slice(0, 128);
+  if (params.reportedName?.trim()) payload.reportedName = params.reportedName.trim().slice(0, 60);
+  if (params.fileId?.trim()) payload.fileId = params.fileId.trim().slice(0, 128);
+  if (params.targetLabel?.trim()) payload.targetLabel = params.targetLabel.trim().slice(0, 140);
+  if (params.evidenceExcerpt?.trim()) {
+    payload.evidenceExcerpt = params.evidenceExcerpt.trim().slice(0, 1000);
+  }
+  if (params.details?.trim()) payload.details = params.details.trim().slice(0, 800);
 
   try {
     await setDoc(doc(db, 'chat_reports', reportId), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `chat_reports/${reportId}`);
   }
+}
+
+export async function decideUniversalReport(params: {
+  reportId: string;
+  decision: ReportAdminDecision;
+  decisionNote: string;
+  report: {
+    reportType: ReportKind;
+    reporterUid: string;
+    reportedUid?: string;
+    chatId?: string;
+    messageId?: string;
+    roomId?: string;
+  };
+}): Promise<void> {
+  const adminUser = auth.currentUser;
+  if (!adminUser) throw new Error('Sessão de administrador necessária.');
+
+  const status = params.decision === 'dismissed' ? 'dismissed' : 'resolved';
+  const note = params.decisionNote.trim().slice(0, 600);
+
+  // 1. Enforce binding action on content/account when applicable
+  if (params.decision === 'content_removed') {
+    if (params.report.chatId && params.report.messageId) {
+      await updateDoc(
+        doc(db, 'chats', params.report.chatId, 'messages', params.report.messageId),
+        {
+          deletedForAll: true,
+          text: '',
+          pinned: false,
+          updatedAt: serverTimestamp(),
+        }
+      ).catch(() => {});
+    } else if (params.report.roomId) {
+      await deleteDoc(doc(db, 'rooms', params.report.roomId)).catch(() => {});
+    }
+  } else if (params.decision === 'user_suspended' && params.report.reportedUid) {
+    await updateDoc(doc(db, 'users', params.report.reportedUid), {
+      disabled: true,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+
+  // 2. Persist final decision on report document
+  try {
+    await updateDoc(doc(db, 'chat_reports', params.reportId), {
+      status,
+      adminDecision: params.decision,
+      adminDecisionNote: note || 'Decisão aplicada pela administração.',
+      decidedByUid: adminUser.uid,
+      decidedByEmail: (adminUser.email || 'admin@escolaconducao.ao').slice(0, 200),
+      decidedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `chat_reports/${params.reportId}`);
+  }
+
+  // 3. Notify reporter & (when warned/content_removed/suspended) reported user
+  const batch = writeBatch(db);
+  const nowMs = Date.now();
+  const decisionTitles: Record<ReportAdminDecision, string> = {
+    dismissed: 'Denúncia analisada pela administração',
+    warned: 'Aviso oficial da moderação',
+    content_removed: 'Conteúdo removido após denúncia',
+    user_suspended: 'Conta suspensa pela moderação',
+  };
+
+  if (params.report.reporterUid) {
+    const repNotifId = safeId(`not_rep_${nowMs}_r`, 120);
+    batch.set(doc(db, 'notifications', repNotifId), {
+      uid: params.report.reporterUid,
+      title: 'Atualização da tua denúncia',
+      body: (
+        note ||
+        `A tua denúncia foi analisada e concluída pela administração (${decisionTitles[params.decision]}).`
+      ).slice(0, 280),
+      kind: 'informative',
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  if (params.report.reportedUid && params.decision !== 'dismissed') {
+    const targetNotifId = safeId(`not_rep_${nowMs}_t`, 120);
+    batch.set(doc(db, 'notifications', targetNotifId), {
+      uid: params.report.reportedUid,
+      title: decisionTitles[params.decision],
+      body: (
+        note ||
+        'A administração analisou uma denúncia e aplicou uma medida final sobre a tua atividade.'
+      ).slice(0, 280),
+      kind: 'informative',
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  await batch.commit().catch(() => {});
+
+  // 4. Write audit log
+  const logId = safeId(`log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, 120);
+  await setDoc(doc(db, 'audit_logs', logId), {
+    actorUid: adminUser.uid,
+    actorEmail: (adminUser.email || 'admin@escolaconducao.ao').slice(0, 200),
+    action: `REPORT_DECISION_${params.decision.toUpperCase()}`,
+    targetType: 'report',
+    targetId: safeId(params.reportId),
+    details: `Decisão final em denúncia (${params.report.reportType}): ${params.decision}. ${note}`.slice(
+      0,
+      900
+    ),
+    createdAt: serverTimestamp(),
+  }).catch(() => {});
 }
 
 export async function markChatNotificationsReadForChat(
@@ -1398,6 +1931,11 @@ export async function searchAuthorizedChatsMessages(params: {
   await Promise.all(
     targetChats.slice(0, 25).map(async (chat) => {
       try {
+        const chatKey = await syncChatE2EKeys(
+          chat.chatId,
+          params.currentUid,
+          chat.memberIds
+        );
         const snap = await getDocs(
           query(
             collection(db, 'chats', chat.chatId, 'messages'),
@@ -1405,8 +1943,10 @@ export async function searchAuthorizedChatsMessages(params: {
             limit(80)
           )
         );
-        snap.docs.forEach((d) => {
-          const m = d.data() as ChatMessage;
+        const decryptedList = await Promise.all(
+          snap.docs.map((d) => decryptChatMessage(d.data() as ChatMessage, chatKey))
+        );
+        decryptedList.forEach((m) => {
           if (m.deletedForAll) return;
           if ((m.deletedForUids || []).includes(params.currentUid)) return;
           if (minCreatedAtMs > 0 && (m.createdAtMs || 0) < minCreatedAtMs) return;

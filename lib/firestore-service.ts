@@ -44,6 +44,12 @@ import {
   validateAdDurationSeconds,
 } from './url-safety';
 import { getActiveLanguage } from './i18n';
+import {
+  getAttemptAnswerDocId,
+  getAttemptQuestionDocId,
+  getAttemptResultDocId,
+  normalizePlayAttempt,
+} from './competition-utils';
 
 function sanitizeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120) || 'id';
@@ -503,6 +509,8 @@ export async function joinCompetitionRoom(
         status: 'WAITING',
         currentQuestionIndex: -1,
         questionsGenerated: false,
+        playAttempt: 1,
+        completedGames: 0,
         online: true,
         joinedAt: serverTimestamp(),
         lastActiveAt: serverTimestamp(),
@@ -526,23 +534,70 @@ export async function joinCompetitionRoom(
   }
 }
 
-export async function startPlayerGame(room: CompetitionRoom): Promise<void> {
+export async function startPlayerGame(
+  room: CompetitionRoom,
+  profile?: UserProfile,
+  options?: { previousQuestionPrompts?: string[]; replay?: boolean }
+): Promise<void> {
   const user = auth.currentUser;
-  if (!user) throw new Error('Sessão expirada.');
+  if (!user) throw new Error('Sessão expirada. Inicia sessão novamente.');
   const idToken = await user.getIdToken();
 
-  // Check if player already generated questions or finished
-  const partRef = doc(db, 'rooms', room.roomId, 'participants', user.uid);
-  const partSnap = await getDoc(partRef);
-  if (!partSnap.exists()) {
-    throw new Error('Entra primeiro na sala.');
-  }
-  const part = partSnap.data() as RoomParticipant;
-  if (part.status === 'FINISHED') {
-    throw new Error('Já concluíste esta competição.');
+  const finishedCount = typeof room.finishedCount === 'number' ? room.finishedCount : 0;
+  if (room.status === 'FINISHED' || finishedCount >= 100) {
+    throw new Error('Esta sala já atingiu 100 finalistas e encerrou.');
   }
 
-  // 1. Check existing per-player questions first to guarantee idempotency and never overwrite immutable docs
+  const partRef = doc(db, 'rooms', room.roomId, 'participants', user.uid);
+  let partSnap = await getDoc(partRef);
+
+  // Auto-join seamlessly if the user clicked Start before initial join finished
+  if (!partSnap.exists()) {
+    const fallbackName = (
+      profile?.displayName ||
+      user.displayName ||
+      user.email?.split('@')[0] ||
+      'Condutor'
+    )
+      .trim()
+      .slice(0, 60);
+    const resolvedProfile: UserProfile = profile || {
+      uid: user.uid,
+      displayName: fallbackName.length >= 2 ? fallbackName : 'Condutor',
+      photoURL: sanitizeAvatarPhotoUrl(user.photoURL) || undefined,
+      totalPoints: 0,
+      wins: 0,
+      gamesPlayed: 0,
+      correctAnswers: 0,
+      totalAnswers: 0,
+      currentStreak: 0,
+      bestStreak: 0,
+      tier: 'Aprendiz',
+      disabled: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    await joinCompetitionRoom(room.roomId, resolvedProfile);
+    partSnap = await getDoc(partRef);
+    if (!partSnap.exists()) {
+      throw new Error(
+        'Não foi possível preparar a tua entrada na sala. Atualiza a página e tenta novamente.'
+      );
+    }
+  }
+
+  const part = partSnap.data() as RoomParticipant;
+  const currentAttempt = normalizePlayAttempt(part.playAttempt);
+  const isReplay = part.status === 'FINISHED';
+  const targetAttempt = isReplay ? currentAttempt + 1 : currentAttempt;
+  const baselineCompletedGames =
+    typeof part.completedGames === 'number' && part.completedGames >= 0
+      ? part.completedGames
+      : isReplay
+        ? 1
+        : 0;
+
+  // 1. Check existing per-player questions scoped by attempt and collect prior prompts to avoid repetition
   const existingQuestionsSnap = await getDocs(
     query(
       collection(db, 'rooms', room.roomId, 'player_questions'),
@@ -550,9 +605,18 @@ export async function startPlayerGame(room: CompetitionRoom): Promise<void> {
     )
   );
   const existingIndices = new Set<number>();
+  const collectedPastPrompts = new Set<string>(
+    (options?.previousQuestionPrompts || []).map((p) => p.trim()).filter(Boolean)
+  );
+
   existingQuestionsSnap.docs.forEach((d) => {
     const qData = d.data() as Partial<RoomQuestion>;
+    const qAtt = normalizePlayAttempt(qData.playAttempt);
+    if (qData.questionText && qAtt < targetAttempt) {
+      collectedPastPrompts.add(qData.questionText.trim());
+    }
     if (
+      qAtt === targetAttempt &&
       typeof qData.questionIndex === 'number' &&
       qData.questionIndex >= 0 &&
       qData.questionIndex < room.totalQuestions
@@ -563,8 +627,8 @@ export async function startPlayerGame(room: CompetitionRoom): Promise<void> {
 
   const hasCompleteQuestionSet = existingIndices.size >= room.totalQuestions;
 
-  if (!part.questionsGenerated && !hasCompleteQuestionSet) {
-    const generationRequestId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  if ((isReplay || !part.questionsGenerated) && !hasCompleteQuestionSet) {
+    const generationRequestId = `${Date.now()}_r${targetAttempt}_${Math.random().toString(36).slice(2, 7)}`;
     const aiRes = await fetch('/api/ai/generate-questions', {
       method: 'POST',
       headers: {
@@ -579,6 +643,7 @@ export async function startPlayerGame(room: CompetitionRoom): Promise<void> {
         roomTitle: room.title,
         language: getActiveLanguage(),
         generationRequestId,
+        previousQuestionPrompts: Array.from(collectedPastPrompts).slice(-25),
       }),
     });
 
@@ -600,11 +665,12 @@ export async function startPlayerGame(room: CompetitionRoom): Promise<void> {
       try {
         const batch = writeBatch(db);
         for (const q of missingQuestions) {
-          const qDocId = `${user.uid}_${q.questionIndex}`;
+          const qDocId = getAttemptQuestionDocId(user.uid, q.questionIndex, targetAttempt);
           const qRef = doc(db, 'rooms', room.roomId, 'player_questions', qDocId);
           batch.set(qRef, {
             ...q,
             uid: user.uid,
+            playAttempt: targetAttempt,
             createdAt: serverTimestamp(),
           });
         }
@@ -639,17 +705,28 @@ export async function startPlayerGame(room: CompetitionRoom): Promise<void> {
     throw new Error(roundData.error || 'Não foi possível iniciar o teu temporizador.');
   }
 
+  const participantPatch: Record<string, unknown> = {
+    status: 'PLAYING',
+    currentQuestionIndex: 0,
+    questionsGenerated: true,
+    questionStartedAtMs: roundData.questionStartedAtMs,
+    questionEndsAtMs: roundData.questionEndsAtMs,
+    questionEndsAt: Timestamp.fromMillis(roundData.questionEndsAtMs),
+    roundToken: roundData.roundToken,
+    lastActiveAt: serverTimestamp(),
+  };
+
+  if (isReplay) {
+    participantPatch.score = 0;
+    participantPatch.correctCount = 0;
+    participantPatch.wrongCount = 0;
+    participantPatch.lastScoredQuestionIndex = -1;
+    participantPatch.playAttempt = targetAttempt;
+    participantPatch.completedGames = baselineCompletedGames;
+  }
+
   try {
-    await updateDoc(partRef, {
-      status: 'PLAYING',
-      currentQuestionIndex: 0,
-      questionsGenerated: true,
-      questionStartedAtMs: roundData.questionStartedAtMs,
-      questionEndsAtMs: roundData.questionEndsAtMs,
-      questionEndsAt: Timestamp.fromMillis(roundData.questionEndsAtMs),
-      roundToken: roundData.roundToken,
-      lastActiveAt: serverTimestamp(),
-    });
+    await updateDoc(partRef, participantPatch);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `rooms/${room.roomId}/participants/${user.uid}`);
   }
@@ -721,12 +798,15 @@ export async function submitPlayerAnswer(params: {
   uid: string;
   displayName: string;
   selectedIndex: number;
+  playAttempt?: number;
 }): Promise<void> {
-  const answerId = `${params.questionIndex}_${params.uid}`;
+  const playAttempt = normalizePlayAttempt(params.playAttempt);
+  const answerId = getAttemptAnswerDocId(params.questionIndex, params.uid, playAttempt);
   const path = `rooms/${params.roomId}/answers/${answerId}`;
   try {
     await setDoc(doc(db, 'rooms', params.roomId, 'answers', answerId), {
       roomId: params.roomId,
+      playAttempt,
       questionIndex: params.questionIndex,
       uid: params.uid,
       displayName: params.displayName.slice(0, 60),
@@ -746,6 +826,9 @@ export async function revealAndScorePlayerRound(params: {
   const user = auth.currentUser;
   if (!user) return null;
   const idToken = await user.getIdToken();
+  const playAttempt = normalizePlayAttempt(
+    params.participant.playAttempt ?? params.question.playAttempt
+  );
 
   const res = await fetch('/api/competition/reveal-answer', {
     method: 'POST',
@@ -756,6 +839,7 @@ export async function revealAndScorePlayerRound(params: {
     body: JSON.stringify({
       roomId: params.room.roomId,
       questionIndex: params.question.questionIndex,
+      playAttempt,
       roundToken: params.participant.roundToken,
       sealedPayload: params.question.sealedPayload,
     }),
@@ -772,7 +856,11 @@ export async function revealAndScorePlayerRound(params: {
     revealProof: string;
   };
 
-  const rDocId = `${user.uid}_${params.question.questionIndex}`;
+  const rDocId = getAttemptQuestionDocId(
+    user.uid,
+    params.question.questionIndex,
+    playAttempt
+  );
   const revealedRef = doc(db, 'rooms', params.room.roomId, 'player_revealed', rDocId);
   let existingRevealed = await getDoc(revealedRef);
 
@@ -781,6 +869,7 @@ export async function revealAndScorePlayerRound(params: {
       await setDoc(revealedRef, {
         roomId: params.room.roomId,
         uid: user.uid,
+        playAttempt,
         questionIndex: params.question.questionIndex,
         correctIndex: revealData.correctIndex,
         explanation: revealData.explanation,
@@ -806,7 +895,7 @@ export async function revealAndScorePlayerRound(params: {
     'rooms',
     params.room.roomId,
     'answers',
-    `${params.question.questionIndex}_${user.uid}`
+    getAttemptAnswerDocId(params.question.questionIndex, user.uid, playAttempt)
   );
 
   let scoredDeltaPoints = 0;
@@ -887,6 +976,7 @@ export async function finishPlayerCompetition(params: {
 
   let nextFinishedCount = typeof params.room.finishedCount === 'number' ? params.room.finishedCount : 0;
   let roomClosed = params.room.status === 'FINISHED';
+  let finishedAttempt = 1;
 
   try {
     await runTransaction(db, async (tx) => {
@@ -895,6 +985,8 @@ export async function finishPlayerCompetition(params: {
 
       const r = roomSnap.data() as CompetitionRoom;
       const p = partSnap.data() as RoomParticipant;
+      finishedAttempt = normalizePlayAttempt(p.playAttempt);
+      const prevCompleted = typeof p.completedGames === 'number' ? p.completedGames : 0;
 
       if (p.status === 'FINISHED') {
         nextFinishedCount = typeof r.finishedCount === 'number' ? r.finishedCount : 0;
@@ -907,20 +999,24 @@ export async function finishPlayerCompetition(params: {
         throw new Error('A sala já concluiu os 100 finalistas e encerrou o ranking.');
       }
 
-      nextFinishedCount = prevFinished + 1;
+      const isFirstFinishInRoom = prevCompleted === 0;
+      nextFinishedCount = isFirstFinishInRoom ? prevFinished + 1 : prevFinished;
       roomClosed = nextFinishedCount >= 100;
 
       tx.update(partRef, {
         status: 'FINISHED',
+        completedGames: prevCompleted + 1,
         finishedAt: serverTimestamp(),
         lastActiveAt: serverTimestamp(),
       });
 
-      tx.update(roomRef, {
-        finishedCount: nextFinishedCount,
-        status: roomClosed ? 'FINISHED' : r.status,
-        updatedAt: serverTimestamp(),
-      });
+      if (isFirstFinishInRoom) {
+        tx.update(roomRef, {
+          finishedCount: nextFinishedCount,
+          status: roomClosed ? 'FINISHED' : r.status,
+          updatedAt: serverTimestamp(),
+        });
+      }
     });
   } catch (err) {
     if (err instanceof Error && !err.message.includes('Missing or insufficient permissions')) {
@@ -943,6 +1039,7 @@ export async function finishPlayerCompetition(params: {
     room: { ...params.room, finishedCount: nextFinishedCount },
     participants,
     profile: params.profile,
+    playAttempt: finishedAttempt,
   });
 
   // Archive competition when 100th finisher completes
@@ -979,6 +1076,7 @@ export async function recordMyCompetitionResult(params: {
   room: CompetitionRoom;
   participants: RoomParticipant[];
   profile: UserProfile;
+  playAttempt?: number;
 }): Promise<void> {
   const sorted = [...params.participants].sort(
     (a, b) => b.score - a.score || b.correctCount - a.correctCount
@@ -987,6 +1085,7 @@ export async function recordMyCompetitionResult(params: {
   if (myIndex === -1) return;
 
   const me = sorted[myIndex];
+  const playAttempt = normalizePlayAttempt(params.playAttempt ?? me.playAttempt);
   const rank = myIndex + 1;
   const isWinner = rank === 1 && sorted.length > 0;
   const totalAnswered = me.correctCount + me.wrongCount;
@@ -995,7 +1094,7 @@ export async function recordMyCompetitionResult(params: {
       ? Math.round((me.correctCount / params.room.totalQuestions) * 100)
       : 0;
 
-  const resultId = `${params.room.roomId}_${params.profile.uid}`;
+  const resultId = getAttemptResultDocId(params.room.roomId, params.profile.uid, playAttempt);
   const resultRef = doc(db, 'results', resultId);
   const existingResult = await getDoc(resultRef);
   if (existingResult.exists()) return; // Idempotent guard!
@@ -1007,6 +1106,7 @@ export async function recordMyCompetitionResult(params: {
       roomTitle: params.room.title,
       uid: params.profile.uid,
       displayName: params.profile.displayName,
+      playAttempt,
       score: me.score,
       correctCount: me.correctCount,
       wrongCount: me.wrongCount,
@@ -1056,21 +1156,22 @@ export async function recordMyCompetitionResult(params: {
     handleFirestoreError(err, OperationType.UPDATE, `users/${params.profile.uid}`);
   }
 
-  // Update global_rankings
+  // Update global_rankings safely relative to existing global doc
   const globalRef = doc(db, 'global_rankings', params.profile.uid);
-  const globalPayload: Record<string, unknown> = {
-    uid: params.profile.uid,
-    displayName: baseProfile.displayName,
-    points: newPoints,
-    wins: newWins,
-    gamesPlayed: newGames,
-    accuracy: overallAcc,
-    updatedAt: serverTimestamp(),
-  };
-  if (baseProfile.photoURL) globalPayload.photoURL = baseProfile.photoURL;
-
   try {
-    await setDoc(globalRef, globalPayload, { merge: true });
+    const globalSnap = await getDoc(globalRef);
+    const prevGlobal = globalSnap.exists() ? globalSnap.data() : null;
+    const globalPayload: Record<string, unknown> = {
+      uid: params.profile.uid,
+      displayName: baseProfile.displayName,
+      points: Math.max(Number(prevGlobal?.points || 0), newPoints),
+      wins: Math.max(Number(prevGlobal?.wins || 0) + (isWinner ? 1 : 0), newWins),
+      gamesPlayed: prevGlobal ? Number(prevGlobal.gamesPlayed || 0) + 1 : newGames,
+      accuracy: overallAcc,
+      updatedAt: serverTimestamp(),
+    };
+    if (baseProfile.photoURL) globalPayload.photoURL = baseProfile.photoURL;
+    await setDoc(globalRef, globalPayload);
   } catch (err) {
     handleFirestoreError(
       err,

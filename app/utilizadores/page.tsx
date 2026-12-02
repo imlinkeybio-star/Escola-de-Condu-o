@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Compass,
   Crown,
+  Flag,
   Gauge,
   Medal,
   Radio,
@@ -23,6 +24,7 @@ import { db, handleFirestoreError, OperationType } from '@/lib/firebase';
 import { useAuth } from '@/components/AuthProvider';
 import { useLanguage } from '@/components/LanguageProvider';
 import { AppShell } from '@/components/AppShell';
+import { UniversalReportModal } from '@/components/UniversalReportModal';
 import {
   AchievementRecord,
   computeDriverTier,
@@ -104,7 +106,7 @@ function extractMillis(ts: unknown): number {
 }
 
 export default function UtilizadoresPage() {
-  const { user, loading, authReady } = useAuth();
+  const { user, profile, loading, authReady } = useAuth();
   const { language, dict } = useLanguage();
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [achievements, setAchievements] = useState<AchievementRecord[]>([]);
@@ -115,6 +117,11 @@ export default function UtilizadoresPage() {
   const [tierFilter, setTierFilter] = useState<TierFilter>('Todos');
   const [sortBy, setSortBy] = useState<SortOption>('points');
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
+  const [reportingUser, setReportingUser] = useState<{
+    uid: string;
+    name: string;
+  } | null>(null);
+  const [reportSentBanner, setReportSentBanner] = useState('');
 
   const formatUnlockedDate = (ts: unknown): string => {
     const ms = extractMillis(ts);
@@ -733,8 +740,56 @@ export default function UtilizadoresPage() {
                 </div>
               )}
             </div>
+
+            {user && selectedUser.uid !== user.uid && (
+              <div className="pt-3 border-t border-white/[0.08] flex justify-end">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setReportingUser({
+                      uid: selectedUser.uid,
+                      name: selectedUser.displayName || dict.common.driverDefault,
+                    })
+                  }
+                  className="px-3.5 py-2 rounded-xl bg-red-600/15 hover:bg-red-600/25 border border-red-500/35 text-xs font-bold text-red-200 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Flag className="w-3.5 h-3.5" />
+                  {dict.users.reportUserBtn}
+                </button>
+              </div>
+            )}
           </div>
         </div>
+      )}
+
+      {reportSentBanner && (
+        <div className="fixed bottom-20 lg:bottom-6 end-4 z-[70] px-4 py-2.5 rounded-xl bg-emerald-950/95 border border-emerald-500/40 text-xs font-bold text-emerald-200 shadow-xl flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{reportSentBanner}</span>
+          <button
+            type="button"
+            onClick={() => setReportSentBanner('')}
+            className="text-slate-300 hover:text-white cursor-pointer ms-2"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {reportingUser && user && (
+        <UniversalReportModal
+          reportType="user"
+          reporterUid={user.uid}
+          reporterName={profile?.displayName}
+          reportedUid={reportingUser.uid}
+          reportedName={reportingUser.name}
+          targetLabel={reportingUser.name}
+          onClose={() => setReportingUser(null)}
+          onSubmitted={() => {
+            setReportSentBanner(dict.users.reportSentToast);
+            setSelectedUid(null);
+          }}
+        />
       )}
     </AppShell>
   );

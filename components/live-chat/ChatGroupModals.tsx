@@ -537,6 +537,7 @@ export function ForwardMessageModal({
         nextAttachment = await uploadChatFileChunked({
           chatId: targetChat.chatId,
           senderUid: currentUser.uid,
+          memberIds: targetChat.memberIds,
           file: clonedFile,
           sendMode: sourceMessage.attachment.sendMode,
           taskId: `fwd_${Date.now()}`,

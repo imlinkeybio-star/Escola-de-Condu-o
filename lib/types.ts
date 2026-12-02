@@ -114,6 +114,8 @@ export interface RoomParticipant {
   status: ParticipantStatus;
   currentQuestionIndex: number;
   questionsGenerated: boolean;
+  playAttempt?: number;
+  completedGames?: number;
   questionStartedAtMs?: number;
   questionEndsAtMs?: number;
   questionEndsAt?: unknown;
@@ -127,6 +129,7 @@ export interface RoomParticipant {
 export interface RoomQuestion {
   roomId: string;
   uid?: string;
+  playAttempt?: number;
   questionIndex: number;
   questionText: string;
   options: string[];
@@ -140,6 +143,7 @@ export interface RoomQuestion {
 
 export interface RoomAnswer {
   roomId: string;
+  playAttempt?: number;
   questionIndex: number;
   uid: string;
   displayName: string;
@@ -150,6 +154,7 @@ export interface RoomAnswer {
 export interface RoomRevealedAnswer {
   roomId: string;
   uid?: string;
+  playAttempt?: number;
   questionIndex: number;
   correctIndex: number;
   explanation: string;
@@ -178,6 +183,7 @@ export interface UserResult {
   roomTitle: string;
   uid: string;
   displayName: string;
+  playAttempt?: number;
   score: number;
   correctCount: number;
   wrongCount: number;

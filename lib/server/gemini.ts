@@ -4,11 +4,27 @@ import {
   LANGUAGE_META_MAP,
   normalizeLanguageCode,
 } from '@/lib/i18n/types';
+import {
+  GeneratedQuestionRaw,
+  VALID_SIGN_TYPES,
+  validateGeneratedQuestionsPayload,
+} from './openai';
+
+export type { GeneratedQuestionRaw };
+
+const PRIMARY_GEMINI_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+const TEXT_FALLBACK_MODELS = [
+  PRIMARY_GEMINI_MODEL,
+  FALLBACK_GEMINI_MODEL,
+] as const;
 
 function getAIClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY não configurada no servidor.');
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new Error(
+      'O serviço de inteligência artificial (Gemini) ainda não está configurado no servidor.'
+    );
   }
   return new GoogleGenAI({
     apiKey,
@@ -20,36 +36,6 @@ function getAIClient(): GoogleGenAI {
     },
   });
 }
-
-export interface GeneratedQuestionRaw {
-  questionText: string;
-  options: string[];
-  correctIndex: number;
-  explanation: string;
-  legalReference: string;
-  category: string;
-  signType: string;
-}
-
-const VALID_SIGN_TYPES = [
-  'none',
-  'lombas',
-  'passagem_peoes',
-  'stop',
-  'cedencia_passagem',
-  'proibido_ultrapassar',
-  'velocidade_60',
-  'velocidade_50',
-  'velocidade_80',
-  'curva_perigosa',
-  'sentido_proibido',
-  'rotunda',
-  'cruzamento',
-  'estacionamento_proibido',
-  'piso_escorregadio',
-  'trabalhos_via',
-  'semaforos',
-] as const;
 
 const ANGOLA_TRAFFIC_THEMES = [
   'Sinalização vertical de perigo, proibição e obrigação segundo o Regulamento de Sinalização de Trânsito em Angola',
@@ -80,6 +66,17 @@ function shufflePickThemes(seedSource: string): string[] {
   return pool.slice(0, 5);
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /503|429|unavailable|high demand|overloaded|resource_exhausted|timeout|fetch failed|econnreset/i.test(
+    msg
+  );
+}
+
 export async function generateAngolaDrivingQuestions(params: {
   count: number;
   difficulty: string;
@@ -87,34 +84,51 @@ export async function generateAngolaDrivingQuestions(params: {
   roomTitle: string;
   playerSeed?: string;
   language?: LanguageCode;
-}): Promise<GeneratedQuestionRaw[]> {
+  previousQuestionPrompts?: string[];
+}): Promise<{ questions: GeneratedQuestionRaw[]; model: string }> {
   const ai = getAIClient();
-  const count = Math.min(Math.max(params.count, 1), 25);
+  const count = Math.min(Math.max(Math.round(params.count), 1), 25);
   const seed = params.playerSeed || `${Date.now()}_${Math.random()}`;
   const selectedThemes = shufflePickThemes(seed);
   const langCode = normalizeLanguageCode(params.language);
   const langMeta = LANGUAGE_META_MAP[langCode];
+  const prevPrompts = Array.isArray(params.previousQuestionPrompts)
+    ? params.previousQuestionPrompts
+        .map((p) => String(p ?? '').trim().slice(0, 140))
+        .filter(Boolean)
+        .slice(0, 25)
+    : [];
+
+  const exclusionBlock =
+    prevPrompts.length > 0
+      ? `\nDO NOT REPEAT OR CLOSELY PARAPHRASE ANY OF THESE PREVIOUSLY PLAYED QUESTIONS IN THIS ROOM:\n- ${prevPrompts.join('\n- ')}`
+      : '';
 
   const systemInstruction = `You are an official driving examiner in Angola for the platform ESCOLA DE CONDUÇÃO LIVE.
-Generate exactly ${count} original and randomized driving theory exam questions written STRICTLY in ${langMeta.aiLanguageName} (${langMeta.bcp47}).
+Generate a JSON array of EXACTLY ${count} original, randomized driving theory exam questions written STRICTLY in ${langMeta.aiLanguageName} (${langMeta.bcp47}).
 Every visible text field ("questionText", all 4 "options", "explanation", "legalReference", and "category") MUST be written naturally, clearly, and accurately in ${langMeta.aiLanguageName}.
 
 STRICT LEGAL ACCURACY RULES (ANGOLA HIGHWAY CODE):
 1. Base all legal facts exclusively on Angolan road traffic legislation and the Angola Highway Code (Decreto-Lei n.º 5/08, Traffic Signs Regulation, DTSER / Viação e Trânsito rules, and the Vienna Convention applicable in Angola).
 2. NEVER invent exact article numbers, fine amounts in Kwanzas, or numerical thresholds unless 100% certain. Cite the applicable principle or statute in ${langMeta.aiLanguageName} (referencing Decree-Law No. 5/08 / Angola Highway Code appropriately).
-3. Each question must have exactly 4 completely distinct, realistic options without prefixes (no A/B/C/D), exactly 1 unambiguous correct answer, and a complete educational explanation.
-4. For the "signType" field, choose the exact identifier from this canonical list (do NOT translate signType): ${VALID_SIGN_TYPES.join(', ')}. Use a specific sign whenever the question involves traffic signage or a related maneuver, or "none" for purely theoretical questions.
-5. Whenever using a specific traffic sign, make sure the question and correct answer match its exact official meaning in Angola.
-6. Maximize variety across sessions (urban roads, roundabouts, national highways, rain, night driving in Angola).`;
+3. Each question must have:
+   - "questionText": clear scenario/question (15 to 420 chars).
+   - "options": array of EXACTLY 4 completely distinct, realistic options without prefixes (no A/B/C/D), max 160 chars each.
+   - "correctIndex": integer 0, 1, 2, or 3 pointing to the 1 unambiguous correct answer.
+   - "explanation": complete educational explanation (20 to 800 chars).
+   - "legalReference": verifiable Angolan legal reference (5 to 200 chars).
+   - "category": thematic category label in ${langMeta.aiLanguageName} (3 to 60 chars).
+   - "signType": exact canonical identifier from [${VALID_SIGN_TYPES.join(', ')}] (do NOT translate signType). Use a specific sign whenever the question involves traffic signage or a related maneuver, or "none" for purely theoretical questions.
+4. Maximize variety across urban roads, roundabouts, national highways, rain, and night driving in Angola, and make all scenarios fresh and distinct from previous rounds.`;
 
   const prompt = `Unique random session: ${seed}.
 Target output language: ${langMeta.aiLanguageName} (${langMeta.bcp47}).
-Create ${count} fresh and varied questions for room "${params.roomTitle}".
+Create ${count} fresh, non-repeating questions for room "${params.roomTitle}".
 Difficulty level: ${params.difficulty}.
 Primary requested category: ${params.category}.
 Priority subtopics for this random round:
-- ${selectedThemes.join('\n- ')}
-If a specific category is requested (other than general/Geral), focus most questions on that topic while keeping original scenarios.`;
+- ${selectedThemes.join('\n- ')}${exclusionBlock}
+If a specific category is requested (other than Geral), focus most questions on that topic while keeping original scenarios.`;
 
   const schema = {
     type: Type.ARRAY,
@@ -163,99 +177,68 @@ If a specific category is requested (other than general/Geral), focus most quest
     },
   };
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents:
-        attempt === 0
-          ? prompt
-          : `${prompt}\nIMPORTANT: Return exactly ${count} complete items in ${langMeta.aiLanguageName} with 4 distinct non-empty options and full explanation.`,
-      config: {
-        systemInstruction,
-        temperature: 1.0,
-        responseMimeType: 'application/json',
-        responseSchema: schema,
-      },
-    });
+  let lastError: unknown = null;
 
-    const rawText = (response.text ?? '').trim();
-    if (!rawText) continue;
+  // Primary: gemini-4-hydrogen (NO temperature/topP/topK), then Fallback: gemini-3.1-flash-lite
+  for (const model of TEXT_FALLBACK_MODELS) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents:
+            attempt === 0
+              ? prompt
+              : `${prompt}\nIMPORTANT: Return a JSON array with EXACTLY ${count} complete items in ${langMeta.aiLanguageName}, each with 4 distinct non-empty options, integer correctIndex 0..3, and full explanation.`,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: schema,
+          },
+        });
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(parsed)) continue;
+        const rawText = (response.text ?? '').trim();
+        if (!rawText) {
+          lastError = new Error('Resposta vazia do Gemini.');
+          continue;
+        }
 
-    const validated: GeneratedQuestionRaw[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== 'object') continue;
-      const q = item as Partial<GeneratedQuestionRaw>;
-      const questionText = String(q.questionText ?? '').trim().slice(0, 480);
-      const rawOpts = Array.isArray(q.options)
-        ? q.options.map((o) => String(o ?? '').trim().slice(0, 180)).filter(Boolean)
-        : [];
-      const uniqueOpts = Array.from(new Set(rawOpts));
-      const explanation = String(q.explanation ?? '').trim().slice(0, 1400);
-      const legalReference = String(q.legalReference ?? '').trim().slice(0, 280);
-      const category = String(q.category ?? params.category).trim().slice(0, 75);
-      const correctIndex =
-        typeof q.correctIndex === 'number' &&
-        Number.isInteger(q.correctIndex) &&
-        q.correctIndex >= 0 &&
-        q.correctIndex <= 3
-          ? q.correctIndex
-          : -1;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          lastError = new Error('Resposta JSON inválida do Gemini.');
+          continue;
+        }
 
-      if (
-        questionText.length < 4 ||
-        uniqueOpts.length < 4 ||
-        correctIndex < 0 ||
-        explanation.length < 6 ||
-        legalReference.length < 3
-      ) {
-        continue;
+        const validated = validateGeneratedQuestionsPayload(
+          parsed,
+          count,
+          params.category
+        );
+        if (validated.length === count) {
+          return { questions: validated, model };
+        }
+        lastError = new Error(
+          `Gemini devolveu ${validated.length} de ${count} perguntas válidas.`
+        );
+      } catch (err) {
+        lastError = err;
+        if (attempt === 0 && isTransientGeminiError(err)) {
+          await delay(650);
+          continue;
+        }
+        if (isTransientGeminiError(err)) {
+          await delay(450);
+          break;
+        }
       }
-
-      const safeSign = VALID_SIGN_TYPES.includes(
-        q.signType as (typeof VALID_SIGN_TYPES)[number]
-      )
-        ? (q.signType as string)
-        : 'none';
-
-      validated.push({
-        questionText,
-        options: uniqueOpts.slice(0, 4),
-        correctIndex,
-        explanation,
-        legalReference,
-        category: category || params.category,
-        signType: safeSign,
-      });
-
-      if (validated.length >= count) break;
-    }
-
-    if (validated.length === count) {
-      return validated;
     }
   }
 
+  console.error('Gemini question generation failed:', lastError);
   throw new Error(
-    'A IA não conseguiu gerar o conjunto completo de perguntas em tempo real. Tenta novamente.'
+    'O serviço Gemini está com muita procura neste momento. Tenta novamente dentro de alguns segundos.'
   );
-}
-
-const TEXT_FALLBACK_MODELS = [
-  'gemini-3.5-flash',
-  'gemini-2.5-flash',
-  'gemini-4-hydrogen',
-] as const;
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function generateTextWithFallback(params: {
@@ -263,27 +246,9 @@ async function generateTextWithFallback(params: {
   prompt: string;
   jsonMode?: boolean;
 }): Promise<string> {
-  // 1. Prefer OpenAI (GPT_API_KEY / GPT_MODEL) when configured
-  const hasGptKey =
-    Boolean(process.env.GPT_API_KEY?.trim()) &&
-    process.env.GPT_API_KEY?.trim() !== 'MY_GPT_API_KEY';
-
-  if (hasGptKey) {
-    try {
-      const { callOpenAITextCompletion } = await import('./openai');
-      return await callOpenAITextCompletion({
-        systemInstruction: params.systemInstruction,
-        prompt: params.prompt,
-        jsonMode: params.jsonMode,
-      });
-    } catch (err) {
-      console.warn('OpenAI text request failed, falling back to Gemini:', err);
-    }
-  }
-
-  // 2. Fallback to Gemini model cascade with retry
   const ai = getAIClient();
   let lastErr: unknown = null;
+
   for (const model of TEXT_FALLBACK_MODELS) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -299,14 +264,21 @@ async function generateTextWithFallback(params: {
         if (text) return text;
       } catch (err) {
         lastErr = err;
-        if (attempt === 0) await delay(350);
+        if (attempt === 0 && isTransientGeminiError(err)) {
+          await delay(500);
+          continue;
+        }
+        if (isTransientGeminiError(err)) {
+          await delay(300);
+          break;
+        }
       }
     }
   }
 
-  console.error('All AI providers failed for text generation:', lastErr);
+  console.error('Gemini text generation failed:', lastErr);
   throw new Error(
-    'O serviço inteligente está com muita procura neste momento. Tenta novamente dentro de alguns segundos.'
+    'O serviço Gemini está com muita procura neste momento. Tenta novamente dentro de alguns segundos.'
   );
 }
 
@@ -392,7 +364,6 @@ Rules:
   };
 }
 
-// In-memory LRU cache for synthesized TTS audio scoped by language (max 100 entries)
 const ttsCache = new Map<string, string>();
 
 export async function synthesizeSpeech(
@@ -417,7 +388,7 @@ export async function synthesizeSpeech(
     };
   }
 
-  // 1. Prefer Google Cloud Text-to-Speech when GOOGLE_CLOUD_TTS_API_KEY is configured
+  // 1. Optional Google Cloud Text-to-Speech if GOOGLE_CLOUD_TTS_API_KEY is explicitly configured
   const cloudTtsKey = process.env.GOOGLE_CLOUD_TTS_API_KEY?.trim();
   if (cloudTtsKey) {
     const attemptCloudTts = async (withVoiceName: boolean) => {
@@ -460,23 +431,11 @@ export async function synthesizeSpeech(
         };
       }
     } catch (err) {
-      console.warn('Cloud TTS falhou, a tentar alternativa:', err);
+      console.warn('Cloud TTS falhou, a tentar Gemini TTS:', err);
     }
   }
 
-  // 2. Try OpenAI TTS if GPT_API_KEY is configured
-  try {
-    const { callOpenAISpeech } = await import('./openai');
-    const openaiAudio = await callOpenAISpeech(cleanText);
-    if (openaiAudio) {
-      cacheTts(cacheKey, openaiAudio.audioBase64);
-      return openaiAudio;
-    }
-  } catch (err) {
-    console.warn('OpenAI TTS falhou, a tentar Gemini TTS:', err);
-  }
-
-  // 3. Built-in Gemini TTS (gemini-3.8-flash-lite-tts) with retry
+  // 2. Built-in Gemini TTS (gemini-3.8-flash-lite-tts) with retry
   if (process.env.GEMINI_API_KEY?.trim()) {
     const ai = getAIClient();
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -518,7 +477,7 @@ export async function synthesizeSpeech(
         }
       } catch (err) {
         console.warn(`Gemini TTS attempt ${attempt + 1} failed:`, err);
-        if (attempt === 0) await delay(350);
+        if (attempt === 0) await delay(400);
       }
     }
   }

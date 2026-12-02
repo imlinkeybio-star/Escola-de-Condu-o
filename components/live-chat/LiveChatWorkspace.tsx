@@ -24,9 +24,11 @@ import {
   Image as ImageIcon,
   Info,
   Loader2,
+  Maximize2,
   MessageSquare,
   MessageSquarePlus,
   Mic,
+  Minimize2,
   MoreVertical,
   Pin,
   PinOff,
@@ -45,6 +47,7 @@ import {
 } from 'lucide-react';
 import {
   collection,
+  doc,
   limit,
   onSnapshot,
   orderBy,
@@ -59,6 +62,7 @@ import { UserProfile } from '@/lib/types';
 import {
   CHAT_REACTION_EMOJIS,
   ChatAttachmentCategory,
+  ChatE2EKeyDoc,
   ChatEnhancementMode,
   ChatFavoriteRecord,
   ChatMemberState,
@@ -68,13 +72,17 @@ import {
   ChatReplySnapshot,
   ChatRoom,
   ChatSendMode,
+  ReportKind,
   UploadProgressState,
 } from '@/lib/chat-types';
 import {
   categorizeChatFile,
   createOrOpenDirectChat,
+  decryptChatFavorite,
+  decryptChatMessage,
   deleteChatMessageForAll,
   deleteChatMessageForMe,
+  editChatMessage,
   enqueueOfflineTextMessage,
   ensureChatPresence,
   formatFileSize,
@@ -86,17 +94,19 @@ import {
   searchAuthorizedChatsMessages,
   sendChatMessage,
   setTypingIndicator,
+  syncChatE2EKeys,
   toggleBlockUser,
   toggleFavoriteMessage,
   toggleMessageReaction,
   togglePinChatMessage,
   triggerOriginalFileDownload,
+  unwrapReceivedChatKey,
   updateChatPresence,
   updateMyChatMemberPrefs,
   uploadChatFileChunked,
-  editChatMessage,
 } from '@/lib/chat-service';
 import defaultAvatarImg from '@/src/assets/images/avatar_driver_default_1795615140872.jpg';
+import { UniversalReportModal } from '@/components/UniversalReportModal';
 import { ChatComposer } from './ChatComposer';
 import { ChatMediaMessage } from './ChatMediaMessage';
 import { OriginalImageViewer } from './OriginalImageViewer';
@@ -109,7 +119,6 @@ import {
   CreateGroupModal,
   ForwardMessageModal,
   GroupInfoModal,
-  ReportMessageModal,
 } from './ChatGroupModals';
 
 type RailTab =
@@ -138,9 +147,27 @@ function formatLastSeen(ms?: number): string {
 
 interface LiveChatWorkspaceProps {
   initialChatId?: string;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
 }
 
-export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps) {
+interface ReportModalContext {
+  reportType: ReportKind;
+  allowTypeSwitch?: boolean;
+  chatId?: string;
+  messageId?: string;
+  fileId?: string;
+  reportedUid?: string;
+  reportedName?: string;
+  targetLabel?: string;
+  evidenceExcerpt?: string;
+}
+
+export function LiveChatWorkspace({
+  initialChatId = '',
+  isFullscreen = false,
+  onToggleFullscreen,
+}: LiveChatWorkspaceProps) {
   const { user, profile } = useAuth();
   const { dict, fmt } = useLanguage();
 
@@ -158,6 +185,9 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
     ChatNotificationRecord[]
   >([]);
   const [favorites, setFavorites] = useState<ChatFavoriteRecord[]>([]);
+  const [decryptedFavorites, setDecryptedFavorites] = useState<
+    ChatFavoriteRecord[]
+  >([]);
 
   const [activeChatId, setActiveChatId] = useState<string>(initialChatId);
   const [openingContactUid, setOpeningContactUid] = useState<string>('');
@@ -165,6 +195,12 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
     Record<string, ChatMemberState>
   >({});
   const [serverMessages, setServerMessages] = useState<ChatMessage[]>([]);
+  const [decryptedServerMessages, setDecryptedServerMessages] = useState<
+    ChatMessage[]
+  >([]);
+  const [chatKeysByChatId, setChatKeysByChatId] = useState<
+    Record<string, CryptoKey>
+  >({});
   const [messageLimit, setMessageLimit] = useState(40);
   const [loadingMessages, setLoadingMessages] = useState(false);
 
@@ -214,7 +250,9 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [groupInfoOpen, setGroupInfoOpen] = useState(false);
   const [forwardMsg, setForwardMsg] = useState<ChatMessage | null>(null);
-  const [reportMsg, setReportMsg] = useState<ChatMessage | null>(null);
+  const [reportContext, setReportContext] = useState<ReportModalContext | null>(
+    null
+  );
 
   // Files tab state (global authorized attachments across chats)
   const [filesTabCat, setFilesTabCat] =
@@ -480,14 +518,16 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
     ]
   );
 
-  // Active Chat subscriptions: members & paginated messages
+  // Active Chat subscriptions: members, E2EE wrapped key & paginated messages
   useEffect(() => {
     if (!user || !activeChatId) {
       setActiveMembers({});
       setServerMessages([]);
+      setDecryptedServerMessages([]);
       return;
     }
 
+    setDecryptedServerMessages([]);
     setLoadingMessages(true);
     const unsubMembers = onSnapshot(
       collection(db, 'chats', activeChatId, 'members'),
@@ -498,6 +538,20 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
           mMap[ms.uid] = ms;
         });
         setActiveMembers(mMap);
+      },
+      () => {}
+    );
+
+    const unsubKey = onSnapshot(
+      doc(db, 'chats', activeChatId, 'e2e_keys', user.uid),
+      (snap) => {
+        if (!snap.exists()) return;
+        const kd = snap.data() as ChatE2EKeyDoc;
+        void unwrapReceivedChatKey(user.uid, activeChatId, kd).then((k) => {
+          if (k) {
+            setChatKeysByChatId((prev) => ({ ...prev, [activeChatId]: k }));
+          }
+        });
       },
       () => {}
     );
@@ -525,9 +579,82 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
 
     return () => {
       unsubMembers();
+      unsubKey();
       unsubMsgs();
     };
   }, [user, activeChatId, messageLimit]);
+
+  // Synchronize & publish E2EE symmetric key for active chat participants
+  const activeMemberIdsKey = activeChat ? activeChat.memberIds.join(',') : '';
+  useEffect(() => {
+    if (!user || !activeChat) return;
+    let active = true;
+    void syncChatE2EKeys(
+      activeChat.chatId,
+      user.uid,
+      activeChat.memberIds,
+      presenceMap
+    ).then((k) => {
+      if (active && k) {
+        setChatKeysByChatId((prev) => ({ ...prev, [activeChat.chatId]: k }));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [user, activeChat, activeMemberIdsKey, presenceMap]);
+
+  // Client-side decryption of active chat messages (text, reply previews, file metadata)
+  const activeChatKey = activeChatId ? chatKeysByChatId[activeChatId] : undefined;
+  useEffect(() => {
+    if (!activeChatId || serverMessages.length === 0) {
+      setDecryptedServerMessages([]);
+      return;
+    }
+    let active = true;
+    void Promise.all(
+      serverMessages.map((m) => decryptChatMessage(m, activeChatKey))
+    ).then((decrypted) => {
+      if (active) setDecryptedServerMessages(decrypted);
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeChatId, serverMessages, activeChatKey]);
+
+  // Client-side decryption of favorite messages across authorized chats
+  useEffect(() => {
+    if (!user || favorites.length === 0) {
+      setDecryptedFavorites([]);
+      return;
+    }
+    let active = true;
+    const run = async () => {
+      const uniqueChatIds = Array.from(new Set(favorites.map((f) => f.chatId)));
+      const keyMap: Record<string, CryptoKey | undefined> = { ...chatKeysByChatId };
+      await Promise.all(
+        uniqueChatIds.map(async (cid) => {
+          if (keyMap[cid]) return;
+          const room = chats.find((c) => c.chatId === cid);
+          const synced = await syncChatE2EKeys(
+            cid,
+            user.uid,
+            room?.memberIds || [user.uid],
+            presenceMap
+          );
+          if (synced) keyMap[cid] = synced;
+        })
+      );
+      const dec = await Promise.all(
+        favorites.map((fav) => decryptChatFavorite(fav, keyMap[fav.chatId]))
+      );
+      if (active) setDecryptedFavorites(dec);
+    };
+    void run();
+    return () => {
+      active = false;
+    };
+  }, [user, favorites, chatKeysByChatId, chats, presenceMap]);
 
   // Auto-flush offline queue when online
   useEffect(() => {
@@ -607,11 +734,12 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
       .map((m) => usersByUid[m.uid]?.displayName || dict.common.studentDefault);
   }, [activeMembers, user, blockedSet, usersByUid, dict.common.studentDefault]);
 
-  // Merge server messages with any offline queued or failed local messages for active chat
+  // Merge decrypted server messages with any offline queued or failed local messages
   const displayedMessages = useMemo(() => {
     if (!activeChatId || !user || !profile) return [];
+    const baseMessages = decryptedServerMessages;
     const nonces = new Set(
-      serverMessages.map((m) => m.clientNonce).filter(Boolean)
+      baseMessages.map((m) => m.clientNonce).filter(Boolean)
     );
     const localQueued: ChatMessage[] = offlineQueue
       .filter(
@@ -634,10 +762,10 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
       (f) => f.chatId === activeChatId && !nonces.has(f.clientNonce)
     );
 
-    return [...serverMessages, ...localQueued, ...localFailed].sort(
+    return [...baseMessages, ...localQueued, ...localFailed].sort(
       (a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0)
     );
-  }, [serverMessages, offlineQueue, failedLocalMsgs, activeChatId, user, profile]);
+  }, [decryptedServerMessages, offlineQueue, failedLocalMsgs, activeChatId, user, profile]);
 
   const activeImageMessages = useMemo(
     () =>
@@ -766,8 +894,8 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
   };
 
   const handleSaveEdit = async (messageId: string, nextText: string) => {
-    if (!activeChat) return;
-    await editChatMessage(activeChat.chatId, messageId, nextText);
+    if (!activeChat || !user) return;
+    await editChatMessage(activeChat.chatId, messageId, nextText, user.uid);
     setEditingMessage(null);
   };
 
@@ -811,6 +939,7 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
         const attachment = await uploadChatFileChunked({
           chatId: params.chat.chatId,
           senderUid: profile.uid,
+          memberIds: params.chat.memberIds,
           file: params.file,
           sendMode: params.sendMode,
           existingFileId: stableFileId,
@@ -1023,7 +1152,13 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
   ];
 
   return (
-    <div className="h-[calc(100dvh-7.5rem)] lg:h-[calc(100dvh-6.2rem)] min-h-[540px] flex rounded-2xl overflow-hidden bg-[#05070B] border border-white/10 shadow-2xl relative">
+    <div
+      className={
+        isFullscreen
+          ? 'h-[100dvh] w-full flex overflow-hidden bg-[#05070B] relative'
+          : 'h-[calc(100dvh-7.5rem)] lg:h-[calc(100dvh-6.2rem)] min-h-[540px] flex rounded-2xl overflow-hidden bg-[#05070B] border border-white/10 shadow-2xl relative'
+      }
+    >
       {/* Toast Notification */}
       <AnimatePresence>
         {toastMsg && (
@@ -1031,7 +1166,7 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
             initial={{ opacity: 0, y: -12 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -12 }}
-            className="fixed top-20 end-4 z-[80] px-4 py-2.5 rounded-xl bg-[#0B1410] border border-[#22C55E]/50 text-xs font-bold text-[#22C55E] shadow-xl flex items-center gap-2"
+            className="fixed top-6 end-4 z-[80] px-4 py-2.5 rounded-xl bg-[#0B1410] border border-[#22C55E]/50 text-xs font-bold text-[#22C55E] shadow-xl flex items-center gap-2"
           >
             <Check className="w-4 h-4 shrink-0" />
             <span>{toastMsg}</span>
@@ -1050,22 +1185,54 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className="w-2.5 h-2.5 rounded-full bg-[#22C55E] shadow-[0_0_10px_#22C55E]" />
-                <h2 className="font-display text-base font-black tracking-wide text-white">
+                <Link
+                  href="/dashboard"
+                  title={dict.chat.backDashboardBtn}
+                  className="w-8 h-8 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 flex items-center justify-center shrink-0 transition-colors"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </Link>
+                <span className="w-2 h-2 rounded-full bg-[#22C55E] shadow-[0_0_10px_#22C55E] shrink-0" />
+                <h2 className="font-display text-base font-black tracking-wide text-white truncate">
                   LIVE <span className="text-[#22C55E]">CHAT</span>
                 </h2>
+                <span
+                  title={dict.chat.e2eeSubtitle}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#22C55E]/15 border border-[#22C55E]/35 text-[10px] font-bold text-[#22C55E] shrink-0"
+                >
+                  <ShieldCheck className="w-3 h-3" />
+                  E2EE
+                </span>
               </div>
-              <p className="text-[11px] text-slate-400 truncate mt-0.5">
+              <p className="text-[11px] text-slate-400 truncate mt-1">
                 {dict.chat.slogan}
               </p>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
+              {onToggleFullscreen && (
+                <button
+                  type="button"
+                  onClick={onToggleFullscreen}
+                  title={
+                    isFullscreen
+                      ? dict.chat.fullscreenExitBtn
+                      : dict.chat.fullscreenEnterBtn
+                  }
+                  className="w-8 h-8 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 flex items-center justify-center cursor-pointer transition-colors"
+                >
+                  {isFullscreen ? (
+                    <Minimize2 className="w-4 h-4" />
+                  ) : (
+                    <Maximize2 className="w-4 h-4" />
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setGlobalSearchOpen(true)}
                 title={dict.chat.globalSearchTitle}
-                className="w-9 h-9 rounded-xl bg-white/[0.06] hover:bg-[#FACC15]/20 text-[#FACC15] flex items-center justify-center cursor-pointer transition-colors"
+                className="w-8 h-8 rounded-xl bg-white/[0.06] hover:bg-[#FACC15]/20 text-[#FACC15] flex items-center justify-center cursor-pointer transition-colors"
               >
                 <Search className="w-4 h-4" />
               </button>
@@ -1073,7 +1240,7 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
                 type="button"
                 onClick={() => setCreateGroupOpen(true)}
                 title={dict.chat.newGroupBtn}
-                className="w-9 h-9 rounded-xl bg-[#22C55E]/15 hover:bg-[#22C55E]/25 border border-[#22C55E]/30 text-[#22C55E] flex items-center justify-center cursor-pointer transition-colors"
+                className="w-8 h-8 rounded-xl bg-[#22C55E]/15 hover:bg-[#22C55E]/25 border border-[#22C55E]/30 text-[#22C55E] flex items-center justify-center cursor-pointer transition-colors"
               >
                 <Users className="w-4 h-4" />
               </button>
@@ -1081,7 +1248,7 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
                 type="button"
                 onClick={() => setRailTab('contacts')}
                 title={dict.chat.newDirectBtn}
-                className="w-9 h-9 rounded-xl bg-[#FACC15] hover:bg-yellow-300 text-black flex items-center justify-center cursor-pointer transition-colors"
+                className="w-8 h-8 rounded-xl bg-[#FACC15] hover:bg-yellow-300 text-black flex items-center justify-center cursor-pointer transition-colors"
               >
                 <MessageSquarePlus className="w-4 h-4" />
               </button>
@@ -1374,7 +1541,7 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
 
           {railTab === 'favorites' && (
             <div className="space-y-2 p-1">
-              {favorites.length === 0 ? (
+              {decryptedFavorites.length === 0 ? (
                 <div className="py-12 text-center space-y-2">
                   <Star className="w-7 h-7 text-[#FACC15]/50 mx-auto" />
                   <p className="text-xs text-slate-400">
@@ -1382,7 +1549,7 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
                   </p>
                 </div>
               ) : (
-                favorites.map((fav) => (
+                decryptedFavorites.map((fav) => (
                   <div
                     key={fav.favoriteId}
                     className="p-3 rounded-xl bg-white/[0.04] border border-white/10 space-y-1.5"
@@ -1539,6 +1706,30 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
                   ))
                 )}
               </div>
+              <div className="p-3 rounded-2xl bg-white/[0.03] border border-white/10 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[#22C55E]">
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>{dict.chat.e2eeActiveBadge}</span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  {dict.chat.e2eeSubtitle}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setReportContext({
+                    reportType: 'other',
+                    allowTypeSwitch: true,
+                    targetLabel: dict.chat.brandTitle,
+                  })
+                }
+                className="w-full px-3.5 py-2.5 rounded-2xl bg-red-600/15 hover:bg-red-600/25 border border-red-500/35 text-xs font-bold text-red-200 flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Flag className="w-4 h-4" />
+                {dict.reports.openSupportReportBtn}
+              </button>
             </div>
           )}
         </div>
@@ -1562,11 +1753,21 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
               <p className="text-xs font-bold text-[#FACC15]">
                 {dict.chat.slogan}
               </p>
+              <p className="text-xs text-[#22C55E] font-semibold">
+                {dict.chat.e2eeActiveBadge} · {dict.chat.e2eeSubtitle}
+              </p>
               <p className="text-xs text-slate-400 pt-1">
                 {dict.chat.selectChatPrompt}
               </p>
             </div>
             <div className="flex flex-wrap justify-center gap-2">
+              <Link
+                href="/dashboard"
+                className="px-4 py-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                {dict.chat.backDashboardBtn}
+              </Link>
               <button
                 type="button"
                 onClick={() => setCreateGroupOpen(true)}
@@ -1609,9 +1810,15 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
                   )}
                 </div>
                 <div className="min-w-0">
-                  <p className="text-sm font-bold text-white truncate">
-                    {activeMeta.title}
-                  </p>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <p className="text-sm font-bold text-white truncate">
+                      {activeMeta.title}
+                    </p>
+                    <ShieldCheck
+                      className="w-3.5 h-3.5 text-[#22C55E] shrink-0"
+                      aria-label={dict.chat.e2eeActiveBadge}
+                    />
+                  </div>
                   <p className="text-[11px] text-[#22C55E] font-medium truncate">
                     {typingNames.length > 0
                       ? `${typingNames[0]} · ${dict.chat.typing}`
@@ -1659,28 +1866,46 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
                     <Info className="w-4 h-4" />
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void toggleBlockUser(
-                        user.uid,
-                        activeMeta.partnerUid,
-                        !activeMeta.isBlocked
-                      )
-                    }
-                    title={
-                      activeMeta.isBlocked
-                        ? dict.chat.unblockUserBtn
-                        : dict.chat.blockUserBtn
-                    }
-                    className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer ${
-                      activeMeta.isBlocked
-                        ? 'bg-red-500/20 text-red-300'
-                        : 'bg-white/[0.05] hover:bg-red-500/15 text-slate-200 hover:text-red-300'
-                    }`}
-                  >
-                    <Ban className="w-4 h-4" />
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReportContext({
+                          reportType: 'user',
+                          chatId: activeChat.chatId,
+                          reportedUid: activeMeta.partnerUid,
+                          reportedName: activeMeta.title,
+                          targetLabel: activeMeta.title,
+                        })
+                      }
+                      title={dict.chat.reportUserBtn}
+                      className="w-9 h-9 rounded-xl bg-white/[0.05] hover:bg-red-500/15 text-slate-200 hover:text-red-300 flex items-center justify-center cursor-pointer"
+                    >
+                      <Flag className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void toggleBlockUser(
+                          user.uid,
+                          activeMeta.partnerUid,
+                          !activeMeta.isBlocked
+                        )
+                      }
+                      title={
+                        activeMeta.isBlocked
+                          ? dict.chat.unblockUserBtn
+                          : dict.chat.blockUserBtn
+                      }
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer ${
+                        activeMeta.isBlocked
+                          ? 'bg-red-500/20 text-red-300'
+                          : 'bg-white/[0.05] hover:bg-red-500/15 text-slate-200 hover:text-red-300'
+                      }`}
+                    >
+                      <Ban className="w-4 h-4" />
+                    </button>
+                  </>
                 )}
               </div>
             </header>
@@ -1694,8 +1919,11 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
                     {dict.chat.pinnedBannerLabel}:
                   </span>
                   <span className="text-slate-200 truncate">
-                    {activeChat.pinnedPreviewText ||
-                      pinnedMessage?.text ||
+                    {pinnedMessage?.text ||
+                      (pinnedMessage?.attachment
+                        ? pinnedMessage.attachment.fileName
+                        : '') ||
+                      activeChat.pinnedPreviewText ||
                       '...'}
                   </span>
                 </div>
@@ -2145,17 +2373,53 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
                           )}
 
                           {!isOwn && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOpenMenuMsgId('');
-                                setReportMsg(msg);
-                              }}
-                              className="w-full px-2.5 py-1.5 rounded-xl hover:bg-red-500/15 flex items-center gap-2 text-red-300 cursor-pointer"
-                            >
-                              <Flag className="w-3.5 h-3.5" />
-                              {dict.chat.reportAction}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setOpenMenuMsgId('');
+                                  setReportContext({
+                                    reportType: 'message',
+                                    chatId: activeChat.chatId,
+                                    messageId: msg.messageId,
+                                    reportedUid: msg.senderUid,
+                                    reportedName: msg.senderName,
+                                    targetLabel: msg.senderName,
+                                    evidenceExcerpt: (
+                                      msg.text ||
+                                      msg.attachment?.fileName ||
+                                      ''
+                                    ).slice(0, 300),
+                                  });
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded-xl hover:bg-red-500/15 flex items-center gap-2 text-red-300 cursor-pointer"
+                              >
+                                <Flag className="w-3.5 h-3.5" />
+                                {dict.chat.reportAction}
+                              </button>
+                              {msg.attachment && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuMsgId('');
+                                    setReportContext({
+                                      reportType: 'file',
+                                      chatId: activeChat.chatId,
+                                      messageId: msg.messageId,
+                                      fileId: msg.attachment!.fileId,
+                                      reportedUid: msg.senderUid,
+                                      reportedName: msg.senderName,
+                                      targetLabel: msg.attachment!.fileName,
+                                      evidenceExcerpt: `${msg.attachment!.fileName} (${formatFileSize(msg.attachment!.sizeBytes)})`,
+                                    });
+                                  }}
+                                  className="w-full px-2.5 py-1.5 rounded-xl hover:bg-red-500/15 flex items-center gap-2 text-red-300 cursor-pointer"
+                                >
+                                  <FileText className="w-3.5 h-3.5" />
+                                  {dict.chat.reportFileBtn}
+                                </button>
+                              )}
+                            </>
                           )}
                         </div>
                       )}
@@ -2278,11 +2542,20 @@ export function LiveChatWorkspace({ initialChatId = '' }: LiveChatWorkspaceProps
         />
       )}
 
-      {reportMsg && (
-        <ReportMessageModal
-          message={reportMsg}
+      {reportContext && (
+        <UniversalReportModal
+          reportType={reportContext.reportType}
+          allowTypeSwitch={reportContext.allowTypeSwitch}
           reporterUid={user.uid}
-          onClose={() => setReportMsg(null)}
+          reporterName={profile.displayName}
+          chatId={reportContext.chatId}
+          messageId={reportContext.messageId}
+          fileId={reportContext.fileId}
+          reportedUid={reportContext.reportedUid}
+          reportedName={reportContext.reportedName}
+          targetLabel={reportContext.targetLabel}
+          evidenceExcerpt={reportContext.evidenceExcerpt}
+          onClose={() => setReportContext(null)}
           onSubmitted={() => showToast(dict.chat.reportSentToast)}
         />
       )}

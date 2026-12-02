@@ -7,6 +7,8 @@ import {
   BookPlus,
   CheckCircle2,
   ClipboardList,
+  Flag,
+  Loader2,
   PlusCircle,
   Shield,
   Trash2,
@@ -33,14 +35,22 @@ import {
   UserProfile,
 } from '@/lib/types';
 import {
+  ChatReportRecord,
+  ReportAdminDecision,
+  ReportKind,
+  ReportStatus,
+} from '@/lib/chat-types';
+import {
   createCompetitionRoom,
   createQuestionBankEntry,
   deleteCompetitionRoom,
   toggleUserDisabledStatus,
 } from '@/lib/firestore-service';
+import { decideUniversalReport } from '@/lib/chat-service';
 import { SIGN_LABELS } from '@/components/TrafficSignDisplay';
 import { useLanguage } from '@/components/LanguageProvider';
 import {
+  formatDateLocale,
   formatNumberLocale,
   tFormat,
   translateCategory,
@@ -51,15 +61,39 @@ import {
 import { APP_OWNER_EMAIL } from '@/lib/url-safety';
 import { toUserFriendlyError } from '@/lib/error-messages';
 
+function getReportTimestampMs(ts: unknown): number {
+  if (!ts) return 0;
+  if (typeof (ts as { toMillis?: () => number }).toMillis === 'function') {
+    return (ts as { toMillis: () => number }).toMillis();
+  }
+  if (typeof (ts as { seconds?: number }).seconds === 'number') {
+    return (ts as { seconds: number }).seconds * 1000;
+  }
+  return 0;
+}
+
 export default function AdminPage() {
   const { user, profile, isAdmin, isOwner, canViewReserved, canAnnounce, loading } =
     useAuth();
   const { language, dict } = useLanguage();
-  const [tab, setTab] = useState<'salas' | 'utilizadores' | 'perguntas' | 'auditoria'>('salas');
+  const [tab, setTab] = useState<
+    'salas' | 'utilizadores' | 'perguntas' | 'denuncias' | 'auditoria'
+  >('salas');
   const [rooms, setRooms] = useState<CompetitionRoom[]>([]);
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [bankItems, setBankItems] = useState<QuestionBankItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [reports, setReports] = useState<ChatReportRecord[]>([]);
+  const [reportStatusFilter, setReportStatusFilter] = useState<
+    'all' | ReportStatus
+  >('all');
+  const [reportTypeFilter, setReportTypeFilter] = useState<
+    'all' | ReportKind
+  >('all');
+  const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>(
+    {}
+  );
+  const [decidingReportId, setDecidingReportId] = useState<string>('');
 
   // Quick Admin Room Creation
   const [roomTitle, setRoomTitle] = useState('');
@@ -113,11 +147,26 @@ export default function AdminPage() {
         ),
       (err) => handleFirestoreError(err, OperationType.LIST, 'audit_logs')
     );
+    const unsubReports = onSnapshot(
+      query(collection(db, 'chat_reports'), limit(80)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as ChatReportRecord)
+          .sort(
+            (a, b) =>
+              getReportTimestampMs(b.createdAt) -
+              getReportTimestampMs(a.createdAt)
+          );
+        setReports(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'chat_reports')
+    );
     return () => {
       unsubRooms();
       unsubUsers();
       unsubBank();
       unsubAudit();
+      unsubReports();
     };
   }, [user, canAccessAdminPage]);
 
@@ -216,11 +265,82 @@ export default function AdminPage() {
     }
   };
 
+  const handleReportDecision = async (
+    report: ChatReportRecord,
+    decision: ReportAdminDecision
+  ) => {
+    if (!canMutateAdmin || decidingReportId) return;
+    setDecidingReportId(report.reportId);
+    setStatusMsg('');
+    try {
+      await decideUniversalReport({
+        reportId: report.reportId,
+        decision,
+        decisionNote: decisionNotes[report.reportId] || '',
+        report: {
+          reportType: report.reportType,
+          reporterUid: report.reporterUid,
+          reportedUid: report.reportedUid,
+          chatId: report.chatId,
+          messageId: report.messageId,
+          roomId: report.roomId,
+        },
+      });
+      setStatusMsg(dict.reports.decisionAppliedToast);
+    } catch (err) {
+      setStatusMsg(toUserFriendlyError(err, dict.reports.decisionError));
+    } finally {
+      setDecidingReportId('');
+    }
+  };
+
+  const pendingReportsCount = reports.filter(
+    (r) => r.status === 'pending' || r.status === 'under_review'
+  ).length;
+
+  const filteredReports = reports.filter((r) => {
+    if (reportStatusFilter !== 'all' && r.status !== reportStatusFilter) {
+      return false;
+    }
+    if (reportTypeFilter !== 'all' && r.reportType !== reportTypeFilter) {
+      return false;
+    }
+    return true;
+  });
+
+  const reportTypeLabel = (kind: ReportKind): string => {
+    switch (kind) {
+      case 'file':
+        return dict.reports.typeFile;
+      case 'user':
+        return dict.reports.typeUser;
+      case 'room':
+        return dict.reports.typeRoom;
+      case 'other':
+        return dict.reports.typeOther;
+      default:
+        return dict.reports.typeMessage;
+    }
+  };
+
+  const reportDecisionLabel = (decision: ReportAdminDecision): string => {
+    switch (decision) {
+      case 'dismissed':
+        return dict.reports.decisionDismiss;
+      case 'warned':
+        return dict.reports.decisionWarn;
+      case 'content_removed':
+        return dict.reports.decisionRemoveContent;
+      case 'user_suspended':
+        return dict.reports.decisionSuspendUser;
+    }
+  };
+
   return (
     <AppShell title={dict.admin.shellTitle}>
       <div className="space-y-6">
         {/* Admin KPI Overview */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
           <div className="bg-[#111520] border border-white/[0.08] rounded-2xl p-4">
             <p className="text-xs text-slate-400">{dict.admin.roomsCount}</p>
             <p className="font-mono-tabular text-2xl font-bold text-white mt-1">
@@ -237,6 +357,12 @@ export default function AdminPage() {
             <p className="text-xs text-slate-400">{dict.admin.questionBankCount}</p>
             <p className="font-mono-tabular text-2xl font-bold text-amber-400 mt-1">
               {formatNumberLocale(language, bankItems.length)}
+            </p>
+          </div>
+          <div className="bg-[#111520] border border-white/[0.08] rounded-2xl p-4">
+            <p className="text-xs text-slate-400">{dict.admin.reportsCount}</p>
+            <p className="font-mono-tabular text-2xl font-bold text-red-400 mt-1">
+              {formatNumberLocale(language, pendingReportsCount)}
             </p>
           </div>
           <div className="bg-[#111520] border border-white/[0.08] rounded-2xl p-4">
@@ -300,19 +426,25 @@ export default function AdminPage() {
               { id: 'salas', label: dict.admin.tabRooms },
               { id: 'utilizadores', label: dict.admin.tabUsers },
               { id: 'perguntas', label: dict.admin.tabQuestions },
+              { id: 'denuncias', label: dict.admin.tabReports, badge: pendingReportsCount },
               { id: 'auditoria', label: dict.admin.tabAudit },
             ] as const
           ).map((t) => (
             <button
               key={t.id}
               onClick={() => setTab(t.id)}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
                 tab === t.id
                   ? 'bg-red-600 text-white'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              {t.label}
+              <span>{t.label}</span>
+              {'badge' in t && t.badge > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-black text-[10px] font-black inline-flex items-center justify-center tabular-nums">
+                  {t.badge > 99 ? '99+' : t.badge}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -610,6 +742,231 @@ export default function AdminPage() {
                 ))
               )}
             </div>
+          </div>
+        )}
+
+        {tab === 'denuncias' && (
+          <div className="space-y-4">
+            <div className="bg-[#111520] border border-white/[0.08] rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: dict.reports.filterAllStatus },
+                    { id: 'pending', label: dict.reports.statusPending },
+                    { id: 'resolved', label: dict.reports.statusResolved },
+                    { id: 'dismissed', label: dict.reports.statusDismissed },
+                  ] as const
+                ).map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => setReportStatusFilter(st.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                      reportStatusFilter === st.id
+                        ? 'bg-red-600 text-white'
+                        : 'bg-white/[0.05] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+              </div>
+
+              <select
+                value={reportTypeFilter}
+                onChange={(e) =>
+                  setReportTypeFilter(e.target.value as 'all' | ReportKind)
+                }
+                className="px-3 py-2 rounded-xl bg-[#090C14] border border-white/15 text-xs text-white"
+              >
+                <option value="all">{dict.reports.filterAllTypes}</option>
+                <option value="message">{dict.reports.typeMessage}</option>
+                <option value="file">{dict.reports.typeFile}</option>
+                <option value="user">{dict.reports.typeUser}</option>
+                <option value="room">{dict.reports.typeRoom}</option>
+                <option value="other">{dict.reports.typeOther}</option>
+              </select>
+            </div>
+
+            {filteredReports.length === 0 ? (
+              <div className="bg-[#111520] border border-white/[0.08] rounded-2xl p-8 text-center space-y-2">
+                <Flag className="w-7 h-7 text-slate-500 mx-auto" />
+                <p className="text-xs text-slate-400">
+                  {dict.reports.emptyReports}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {filteredReports.map((rep) => {
+                  const isBusy = decidingReportId === rep.reportId;
+                  const isDecided = Boolean(rep.adminDecision);
+                  const createdMs = getReportTimestampMs(rep.createdAt);
+                  const statusTone =
+                    rep.status === 'resolved'
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                      : rep.status === 'dismissed'
+                        ? 'bg-slate-500/15 text-slate-300 border-slate-500/35'
+                        : 'bg-amber-500/15 text-amber-300 border-amber-500/35';
+
+                  return (
+                    <div
+                      key={rep.reportId}
+                      className="bg-[#111520] border border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="px-2.5 py-1 rounded-lg bg-red-500/15 border border-red-500/30 text-[11px] font-bold text-red-200">
+                            {reportTypeLabel(rep.reportType)}
+                          </span>
+                          <span
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold ${statusTone}`}
+                          >
+                            {rep.status === 'resolved'
+                              ? dict.reports.statusResolved
+                              : rep.status === 'dismissed'
+                                ? dict.reports.statusDismissed
+                                : dict.reports.statusPending}
+                          </span>
+                          {rep.targetLabel && (
+                            <span className="text-xs font-bold text-white">
+                              {rep.targetLabel}
+                            </span>
+                          )}
+                        </div>
+                        {createdMs > 0 && (
+                          <span className="text-[11px] text-slate-400 font-mono-tabular">
+                            {formatDateLocale(language, new Date(createdMs))}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300">
+                        <p>
+                          <strong className="text-slate-400">
+                            {dict.reports.reporterLabel}:
+                          </strong>{' '}
+                          {rep.reporterName || rep.reporterUid}
+                        </p>
+                        {(rep.reportedName || rep.reportedUid) && (
+                          <p>
+                            <strong className="text-slate-400">
+                              {dict.reports.reportedLabel}:
+                            </strong>{' '}
+                            {rep.reportedName || rep.reportedUid}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="p-3 rounded-xl bg-[#090C14] border border-white/[0.06] space-y-1.5 text-xs">
+                        <p className="font-bold text-amber-300">{rep.reason}</p>
+                        {rep.details && (
+                          <p className="text-slate-200 whitespace-pre-wrap break-words">
+                            {rep.details}
+                          </p>
+                        )}
+                        {rep.evidenceExcerpt && (
+                          <p className="text-[11px] text-slate-400 border-t border-white/[0.06] pt-1.5 break-words">
+                            {dict.reports.evidenceLabel}: {rep.evidenceExcerpt}
+                          </p>
+                        )}
+                      </div>
+
+                      {isDecided && rep.adminDecision && (
+                        <div className="p-3 rounded-xl bg-emerald-950/35 border border-emerald-500/25 text-xs space-y-1">
+                          <p className="font-bold text-emerald-300">
+                            {dict.reports.finalDecisionPrefix}:{' '}
+                            {reportDecisionLabel(rep.adminDecision)}
+                          </p>
+                          {rep.adminDecisionNote && (
+                            <p className="text-slate-200">
+                              {rep.adminDecisionNote}
+                            </p>
+                          )}
+                          {rep.decidedByEmail && (
+                            <p className="text-[11px] text-slate-400">
+                              {rep.decidedByEmail}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {canMutateAdmin && (
+                        <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
+                          <input
+                            type="text"
+                            maxLength={600}
+                            value={decisionNotes[rep.reportId] ?? rep.adminDecisionNote ?? ''}
+                            onChange={(e) =>
+                              setDecisionNotes((prev) => ({
+                                ...prev,
+                                [rep.reportId]: e.target.value,
+                              }))
+                            }
+                            placeholder={dict.reports.decisionNotePlaceholder}
+                            className="w-full px-3 py-2 rounded-xl bg-[#090C14] border border-white/15 text-xs text-white focus:outline-none focus:border-red-400"
+                          />
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() =>
+                                void handleReportDecision(rep, 'dismissed')
+                              }
+                              className="px-3 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-60 text-xs font-bold text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              {isBusy && (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              )}
+                              {dict.reports.decisionDismiss}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() =>
+                                void handleReportDecision(rep, 'warned')
+                              }
+                              className="px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/35 disabled:opacity-60 text-xs font-bold text-amber-200 inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              {dict.reports.decisionWarn}
+                            </button>
+                            {(rep.messageId || rep.roomId) && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleReportDecision(
+                                    rep,
+                                    'content_removed'
+                                  )
+                                }
+                                className="px-3 py-2 rounded-xl bg-orange-600/25 hover:bg-orange-600/35 border border-orange-500/40 disabled:opacity-60 text-xs font-bold text-orange-200 inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                {dict.reports.decisionRemoveContent}
+                              </button>
+                            )}
+                            {rep.reportedUid && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleReportDecision(
+                                    rep,
+                                    'user_suspended'
+                                  )
+                                }
+                                className="px-3 py-2 rounded-xl bg-red-600/25 hover:bg-red-600/40 border border-red-500/45 disabled:opacity-60 text-xs font-bold text-red-200 inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                {dict.reports.decisionSuspendUser}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

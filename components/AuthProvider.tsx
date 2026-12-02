@@ -23,6 +23,7 @@ import {
   touchUserPresence,
 } from '@/lib/firestore-service';
 import { StaffPermission, UserPrivateInfo, UserProfile } from '@/lib/types';
+import { publishUserE2EPublicKey } from '@/lib/chat-service';
 import { isAppOwnerEmail } from '@/lib/url-safety';
 
 interface AuthContextValue {
@@ -156,11 +157,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [user]);
 
-  // Keep user lastActiveAt fresh for real-time 3-day offline analytics
+  // Keep user lastActiveAt fresh & ensure E2EE public key is published
   useEffect(() => {
     if (!user) return;
     const uid = user.uid;
     void touchUserPresence(uid);
+    void publishUserE2EPublicKey(uid);
     const interval = setInterval(() => {
       void touchUserPresence(uid);
     }, 10 * 60 * 1000);

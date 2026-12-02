@@ -10,6 +10,7 @@ import {
   Clock,
   Copy,
   Crown,
+  Flag,
   Info,
   Lock,
   Play,
@@ -51,11 +52,17 @@ import {
   startPlayerGame,
   submitPlayerAnswer,
 } from '@/lib/firestore-service';
+import {
+  getAttemptAnswerDocId,
+  getAttemptQuestionDocId,
+  normalizePlayAttempt,
+} from '@/lib/competition-utils';
 import { useAuth } from './AuthProvider';
 import { useLanguage } from './LanguageProvider';
 import { useVoiceExaminer } from '@/hooks/useVoiceExaminer';
 import { TrafficSignDisplay } from './TrafficSignDisplay';
 import { toUserFriendlyError } from '@/lib/error-messages';
+import { UniversalReportModal } from './UniversalReportModal';
 import {
   formatNumberLocale,
   tFormat,
@@ -98,6 +105,8 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
     }
   };
   const [room, setRoom] = useState<CompetitionRoom | null>(null);
+  const [reportRoomOpen, setReportRoomOpen] = useState(false);
+  const [reportToast, setReportToast] = useState('');
   const [participants, setParticipants] = useState<RoomParticipant[]>([]);
   const [currentQuestionState, setCurrentQuestionState] =
     useState<RoomQuestion | null>(null);
@@ -119,6 +128,7 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
     qIndex: number;
     left: number;
   }>({ qIndex: -1, left: 8 });
+  const [joiningRoom, setJoiningRoom] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [starting, setStarting] = useState(false);
   const [generationStatus, setGenerationStatus] = useState<
@@ -149,9 +159,20 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
 
   useEffect(() => {
     if (!user || !profile || !roomId) return;
-    void joinCompetitionRoom(roomId, profile).catch((err) => {
-      setErrorMsg(toUserFriendlyError(err, dict.arena.joinError));
-    });
+    let active = true;
+    setJoiningRoom(true);
+    void joinCompetitionRoom(roomId, profile)
+      .catch((err) => {
+        if (active) {
+          setErrorMsg(toUserFriendlyError(err, dict.arena.joinError));
+        }
+      })
+      .finally(() => {
+        if (active) setJoiningRoom(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [user, profile, roomId, dict.arena.joinError]);
 
   useEffect(() => {
@@ -194,6 +215,7 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
 
   const myParticipant = participants.find((p) => p.uid === user?.uid) || null;
   const myStatus: ParticipantStatus = myParticipant?.status || 'WAITING';
+  const myAttempt = normalizePlayAttempt(myParticipant?.playAttempt);
   const qIndex = myParticipant?.currentQuestionIndex ?? -1;
   const finishedCount = Math.max(
     typeof room?.finishedCount === 'number' ? room.finishedCount : 0,
@@ -202,10 +224,10 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
   const isRoomClosed =
     room?.status === 'FINISHED' || finishedCount >= 100;
 
-  // Listen to this player's current AI-generated question
+  // Listen to this player's current AI-generated question (scoped by attempt)
   useEffect(() => {
     if (!user || !roomId || qIndex < 0) return;
-    const qDocId = `${user.uid}_${qIndex}`;
+    const qDocId = getAttemptQuestionDocId(user.uid, qIndex, myAttempt);
     const qPath = `rooms/${roomId}/player_questions/${qDocId}`;
     const unsub = onSnapshot(
       doc(db, 'rooms', roomId, 'player_questions', qDocId),
@@ -217,12 +239,12 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
       (err) => handleFirestoreError(err, OperationType.GET, qPath)
     );
     return () => unsub();
-  }, [user, roomId, qIndex]);
+  }, [user, roomId, qIndex, myAttempt]);
 
-  // Listen to this player's answer for current round
+  // Listen to this player's answer for current round (scoped by attempt)
   useEffect(() => {
     if (!user || !roomId || qIndex < 0) return;
-    const ansId = `${qIndex}_${user.uid}`;
+    const ansId = getAttemptAnswerDocId(qIndex, user.uid, myAttempt);
     const unsub = onSnapshot(
       doc(db, 'rooms', roomId, 'answers', ansId),
       (snap) => {
@@ -232,12 +254,12 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
         handleFirestoreError(err, OperationType.GET, `rooms/${roomId}/answers/${ansId}`)
     );
     return () => unsub();
-  }, [user, roomId, qIndex]);
+  }, [user, roomId, qIndex, myAttempt]);
 
-  // Listen to this player's revealed answer for current round
+  // Listen to this player's revealed answer for current round (scoped by attempt)
   useEffect(() => {
     if (!user || !roomId || qIndex < 0) return;
-    const rDocId = `${user.uid}_${qIndex}`;
+    const rDocId = getAttemptQuestionDocId(user.uid, qIndex, myAttempt);
     const rPath = `rooms/${roomId}/player_revealed/${rDocId}`;
     const unsub = onSnapshot(
       doc(db, 'rooms', roomId, 'player_revealed', rDocId),
@@ -249,18 +271,24 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
       (err) => handleFirestoreError(err, OperationType.GET, rPath)
     );
     return () => unsub();
-  }, [user, roomId, qIndex]);
+  }, [user, roomId, qIndex, myAttempt]);
 
   const currentQuestion =
-    qIndex >= 0 && currentQuestionState?.questionIndex === qIndex
+    qIndex >= 0 &&
+    currentQuestionState?.questionIndex === qIndex &&
+    normalizePlayAttempt(currentQuestionState?.playAttempt) === myAttempt
       ? currentQuestionState
       : null;
   const myAnswer =
-    qIndex >= 0 && myAnswerState?.questionIndex === qIndex
+    qIndex >= 0 &&
+    myAnswerState?.questionIndex === qIndex &&
+    normalizePlayAttempt(myAnswerState?.playAttempt) === myAttempt
       ? myAnswerState
       : null;
   const revealed =
-    qIndex >= 0 && revealedState?.questionIndex === qIndex
+    qIndex >= 0 &&
+    revealedState?.questionIndex === qIndex &&
+    normalizePlayAttempt(revealedState?.playAttempt) === myAttempt
       ? revealedState
       : null;
 
@@ -333,7 +361,7 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
     if (myStatus !== 'PLAYING' || isRoomClosed || !currentQuestion || !room) {
       return;
     }
-    const key = `${room.roomId}_${currentQuestion.questionIndex}`;
+    const key = `${room.roomId}_r${myAttempt}_${currentQuestion.questionIndex}`;
     if (spokenQuestionRef.current === key) return;
     spokenQuestionRef.current = key;
 
@@ -347,7 +375,7 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
       d: currentQuestion.options[3],
     });
     void speak(narration);
-  }, [myStatus, isRoomClosed, room, currentQuestion, speak, dict.arena.speechQuestion]);
+  }, [myStatus, isRoomClosed, room, myAttempt, currentQuestion, speak, dict.arena.speechQuestion]);
 
   // Voice Examiner narration on answer reveal
   useEffect(() => {
@@ -360,7 +388,7 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
     ) {
       return;
     }
-    const key = `${room.roomId}_reveal_${revealed.questionIndex}`;
+    const key = `${room.roomId}_r${myAttempt}_reveal_${revealed.questionIndex}`;
     if (spokenRevealRef.current === key) return;
     spokenRevealRef.current = key;
 
@@ -372,7 +400,7 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
       explanation: revealed.explanation,
     });
     void speak(narration);
-  }, [myStatus, isRoomClosed, room, revealed, currentQuestion, speak, dict.arena.speechReveal]);
+  }, [myStatus, isRoomClosed, room, myAttempt, revealed, currentQuestion, speak, dict.arena.speechReveal]);
 
   // Advance to next question or finish ONLY for this player
   const handleAdvanceRound = useCallback(async () => {
@@ -458,20 +486,23 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
 
         const qs = qSnaps.docs
           .map((d) => d.data() as RoomQuestion)
+          .filter((q) => normalizePlayAttempt(q.playAttempt) === myAttempt)
           .sort((a, b) => a.questionIndex - b.questionIndex);
         setAllQuestions(qs);
 
         const revMap: Record<number, RoomRevealedAnswer> = {};
         rSnaps.docs.forEach((d) => {
           const r = d.data() as RoomRevealedAnswer;
-          revMap[r.questionIndex] = r;
+          if (normalizePlayAttempt(r.playAttempt) === myAttempt) {
+            revMap[r.questionIndex] = r;
+          }
         });
         setAllRevealed(revMap);
 
         const ansMap: Record<number, RoomAnswer> = {};
         aSnaps.docs.forEach((d) => {
           const a = d.data() as RoomAnswer;
-          if (a.uid === user.uid) {
+          if (a.uid === user.uid && normalizePlayAttempt(a.playAttempt) === myAttempt) {
             ansMap[a.questionIndex] = a;
           }
         });
@@ -482,7 +513,7 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
     };
 
     void loadMyReview();
-  }, [room, user, myStatus, isRoomClosed, myParticipant, speak, dict.arena.speechFinish]);
+  }, [room, user, myStatus, isRoomClosed, myParticipant, myAttempt, speak, dict.arena.speechFinish]);
 
   const handleStartMyGame = async () => {
     if (!room || starting || startingLockRef.current || isRoomClosed) return;
@@ -493,7 +524,40 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
     revealTriggeredForRef.current = -1;
     advanceTriggeredForRef.current = -1;
     try {
-      await startPlayerGame(room);
+      await startPlayerGame(room, profile || undefined);
+      setGenerationStatus('completed');
+    } catch (err) {
+      setGenerationStatus('failed');
+      setErrorMsg(toUserFriendlyError(err, dict.arena.startError));
+    } finally {
+      startingLockRef.current = false;
+      setStarting(false);
+    }
+  };
+
+  const handleReplayMyGame = async () => {
+    if (!room || starting || startingLockRef.current || isRoomClosed) return;
+    const previousPrompts = allQuestions.map((q) => q.questionText).filter(Boolean);
+    startingLockRef.current = true;
+    setStarting(true);
+    setGenerationStatus('generating');
+    setErrorMsg(null);
+    revealTriggeredForRef.current = -1;
+    advanceTriggeredForRef.current = -1;
+    spokenQuestionRef.current = '';
+    spokenRevealRef.current = '';
+    spokenFinishRef.current = false;
+    setCurrentQuestionState(null);
+    setMyAnswerState(null);
+    setRevealedState(null);
+    setAllQuestions([]);
+    setAllRevealed({});
+    setAllMyAnswers({});
+    try {
+      await startPlayerGame(room, profile || undefined, {
+        previousQuestionPrompts: previousPrompts,
+        replay: true,
+      });
       setGenerationStatus('completed');
     } catch (err) {
       setGenerationStatus('failed');
@@ -528,6 +592,7 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
         uid: user.uid,
         displayName: profile.displayName,
         selectedIndex: idx,
+        playAttempt: myAttempt,
       });
     } catch (err) {
       setErrorMsg(toUserFriendlyError(err, dict.arena.submitError));
@@ -664,6 +729,17 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
             </span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => setReportRoomOpen(true)}
+            title={dict.arena.reportRoomBtn}
+            aria-label={dict.arena.reportRoomBtn}
+            className="min-h-[40px] px-3 rounded-xl border bg-white/[0.04] hover:bg-red-500/15 border-white/10 hover:border-red-500/40 text-slate-300 hover:text-red-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Flag className="w-4 h-4" />
+            <span className="hidden md:inline">{dict.arena.reportRoomBtn}</span>
+          </button>
+
           {myStatus === 'PLAYING' && !isRoomClosed && (
             <div
               className={`min-h-[40px] px-3.5 rounded-xl flex items-center gap-2 font-mono-tabular font-bold text-base border ${
@@ -678,6 +754,19 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
           )}
         </div>
       </div>
+
+      {reportToast && (
+        <div className="p-3.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-sm text-emerald-200 flex items-center justify-between gap-2">
+          <span>{reportToast}</span>
+          <button
+            type="button"
+            onClick={() => setReportToast('')}
+            className="text-xs underline cursor-pointer"
+          >
+            {dict.common.close}
+          </button>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="p-3.5 rounded-xl bg-red-950/60 border border-red-500/40 text-sm text-red-200 flex items-center justify-between gap-2">
@@ -789,6 +878,17 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
                 )}
 
                 <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                  {myStatus === 'FINISHED' && !isRoomClosed && (
+                    <button
+                      type="button"
+                      onClick={handleReplayMyGame}
+                      disabled={starting}
+                      className="min-h-[46px] px-6 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-black text-sm font-extrabold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      {starting ? dict.arena.generatingAiBtn : dict.arena.playAgainBtn}
+                    </button>
+                  )}
                   <Link
                     href="/salas"
                     className="px-6 py-3 rounded-xl bg-red-600 hover:bg-red-500 text-white text-sm font-bold"
@@ -991,11 +1091,15 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
                 </p>
                 <button
                   onClick={handleStartMyGame}
-                  disabled={starting}
+                  disabled={starting || joiningRoom}
                   className="w-full sm:w-auto min-h-[50px] px-8 py-3 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white font-bold text-sm inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   <Play className="w-4 h-4 fill-current" />
-                  {starting ? dict.arena.generatingAiBtn : dict.arena.startMyGameBtn}
+                  {joiningRoom
+                    ? dict.arena.joiningRoomBtn
+                    : starting
+                      ? dict.arena.generatingAiBtn
+                      : dict.arena.startMyGameBtn}
                 </button>
                 {generationStatus === 'failed' && errorMsg && (
                   <p className="text-xs text-red-300 font-medium break-words">
@@ -1325,6 +1429,20 @@ export function LiveCompetitionArena({ roomId }: { roomId: string }) {
           </div>
         </aside>
       </div>
+
+      {reportRoomOpen && user && room && (
+        <UniversalReportModal
+          reportType="room"
+          reporterUid={user.uid}
+          reporterName={profile?.displayName}
+          roomId={room.roomId}
+          reportedUid={room.hostId}
+          reportedName={room.hostName}
+          targetLabel={`${room.title} (${room.code})`}
+          onClose={() => setReportRoomOpen(false)}
+          onSubmitted={() => setReportToast(dict.reports.sentToast)}
+        />
+      )}
     </div>
   );
 }

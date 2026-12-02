@@ -49,10 +49,21 @@ export interface ChatAttachmentMeta {
   sendMode: ChatSendMode;
   chunkCount: number;
   sha256: string;
-  previewDataUrl?: string; // Lightweight inline thumbnail only; original bytes always untouched in chunks
+  previewDataUrl?: string; // Lightweight inline thumbnail decrypted in client memory only
+  encryptedMeta?: string; // E2EE ciphertext of { fileName, mimeType, extension, previewDataUrl }
   isEnhanced?: boolean;
   originalFileId?: string;
   enhancementMode?: ChatEnhancementMode;
+}
+
+export interface ChatE2EKeyDoc {
+  uid: string;
+  chatId: string;
+  senderUid: string;
+  senderPubJwk: string;
+  iv: string;
+  wrappedKeyB64: string;
+  updatedAt?: Timestamp | null;
 }
 
 export interface ChatReplySnapshot {
@@ -168,6 +179,7 @@ export interface ChatPresence {
   notificationsEnabled: boolean;
   groupNotificationsEnabled: boolean;
   showPreviews: boolean;
+  e2ePublicKeyJwk?: string;
   updatedAt?: Timestamp | null;
 }
 
@@ -199,16 +211,35 @@ export interface ChatNotificationRecord {
   createdAt?: Timestamp | null;
 }
 
+export type ReportKind = 'message' | 'file' | 'user' | 'room' | 'other';
+export type ReportStatus = 'pending' | 'under_review' | 'resolved' | 'dismissed';
+export type ReportAdminDecision =
+  | 'dismissed'
+  | 'warned'
+  | 'content_removed'
+  | 'user_suspended';
+
 export interface ChatReportRecord {
   reportId: string;
+  reportType: ReportKind;
   reporterUid: string;
-  chatId: string;
-  messageId: string;
-  reportedUid: string;
+  reporterName?: string;
+  chatId?: string;
+  messageId?: string;
+  roomId?: string;
+  reportedUid?: string;
+  reportedName?: string;
   fileId?: string;
+  targetLabel?: string;
+  evidenceExcerpt?: string;
   reason: string;
   details?: string;
-  status: 'pending' | 'reviewed';
+  status: ReportStatus;
+  adminDecision?: ReportAdminDecision;
+  adminDecisionNote?: string;
+  decidedByUid?: string;
+  decidedByEmail?: string;
+  decidedAt?: Timestamp | null;
   createdAt?: Timestamp | null;
 }
 

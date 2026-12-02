@@ -64,6 +64,7 @@ interface AppShellProps {
   children: React.ReactNode;
   title?: string;
   hideBottomNav?: boolean;
+  fullScreen?: boolean;
 }
 
 function getTimestampMillis(ts: unknown): number {
@@ -81,6 +82,7 @@ export function AppShell({
   children,
   title,
   hideBottomNav = false,
+  fullScreen = false,
 }: AppShellProps) {
   const pathname = usePathname();
   const router = useRouter();
@@ -404,7 +406,14 @@ export function AppShell({
     }
   };
 
-  return (
+  const isFullScreenViewport =
+    fullScreen && !(user && (totpChecking || totpRequired));
+
+  return isFullScreenViewport ? (
+    <div className="min-h-screen w-full bg-[#05070B] text-slate-100">
+      {children}
+    </div>
+  ) : (
     <div className="min-h-screen w-full max-w-full overflow-x-clip bg-[#07090F] text-slate-100 flex">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 lg:start-0 bg-[#0D101A] border-e border-white/[0.08] z-30">

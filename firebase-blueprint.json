@@ -104,7 +104,9 @@
         "questionStartedAtMs": { "type": "integer" },
         "questionEndsAtMs": { "type": "integer" },
         "questionEndsAt": { "type": "string", "format": "date-time" },
-        "roundToken": { "type": "string", "maxLength": 256 },
+        "roundToken": { "type": "string", "maxLength": 512 },
+        "playAttempt": { "type": "integer" },
+        "completedGames": { "type": "integer" },
         "finishedAt": { "type": "string", "format": "date-time" },
         "online": { "type": "boolean" },
         "joinedAt": { "type": "string", "format": "date-time" },
@@ -119,6 +121,7 @@
       "properties": {
         "roomId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "playAttempt": { "type": "integer" },
         "questionIndex": { "type": "integer" },
         "questionText": { "type": "string", "minLength": 5, "maxLength": 500 },
         "options": { "type": "array" },
@@ -137,6 +140,7 @@
       "type": "object",
       "properties": {
         "roomId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "playAttempt": { "type": "integer" },
         "questionIndex": { "type": "integer" },
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 2, "maxLength": 60 },
@@ -152,6 +156,7 @@
       "properties": {
         "roomId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "playAttempt": { "type": "integer" },
         "questionIndex": { "type": "integer" },
         "correctIndex": { "type": "integer" },
         "explanation": { "type": "string", "maxLength": 1500 },
@@ -190,6 +195,7 @@
         "roomTitle": { "type": "string", "maxLength": 100 },
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "maxLength": 60 },
+        "playAttempt": { "type": "integer" },
         "score": { "type": "integer" },
         "correctCount": { "type": "integer" },
         "wrongCount": { "type": "integer" },
@@ -396,7 +402,7 @@
         "senderUid": { "type": "string", "maxLength": 128 },
         "senderName": { "type": "string", "maxLength": 60 },
         "type": { "type": "string", "enum": ["text", "image", "video", "audio", "file"] },
-        "text": { "type": "string", "maxLength": 4000 },
+        "text": { "type": "string", "maxLength": 20000 },
         "deletedForAll": { "type": "boolean" },
         "deletedForUids": { "type": "array" },
         "pinned": { "type": "boolean" },
@@ -440,9 +446,24 @@
       },
       "required": ["chunkId", "fileId", "chatId", "senderUid", "chunkIndex", "dataBase64", "createdAt"]
     },
+    "ChatE2EKey": {
+      "title": "ChatE2EKey",
+      "description": "ECDH-wrapped AES-256-GCM conversation symmetric key per member.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "chatId": { "type": "string", "maxLength": 128 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderPubJwk": { "type": "string", "maxLength": 1500 },
+        "iv": { "type": "string", "maxLength": 128 },
+        "wrappedKeyB64": { "type": "string", "maxLength": 512 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "chatId", "senderUid", "senderPubJwk", "iv", "wrappedKeyB64", "updatedAt"]
+    },
     "ChatPresence": {
       "title": "ChatPresence",
-      "description": "User online/last-seen state, chat privacy settings, notifications, and blocked users.",
+      "description": "User online/last-seen state, chat privacy settings, notifications, E2EE public key, and blocked users.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
@@ -454,13 +475,14 @@
         "notificationsEnabled": { "type": "boolean" },
         "groupNotificationsEnabled": { "type": "boolean" },
         "showPreviews": { "type": "boolean" },
+        "e2ePublicKeyJwk": { "type": "string", "maxLength": 1500 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "online", "lastSeenAtMs", "hideOnline", "hideLastSeen", "blockedUids", "notificationsEnabled", "groupNotificationsEnabled", "showPreviews", "updatedAt"]
     },
     "ChatFavoriteRecord": {
       "title": "ChatFavoriteRecord",
-      "description": "User's bookmarked favorite chat messages.",
+      "description": "User's encrypted favorite chat messages.",
       "type": "object",
       "properties": {
         "favoriteId": { "type": "string", "maxLength": 200 },
@@ -470,8 +492,8 @@
         "messageId": { "type": "string", "maxLength": 128 },
         "senderName": { "type": "string", "maxLength": 60 },
         "type": { "type": "string", "enum": ["text", "image", "video", "audio", "file"] },
-        "previewText": { "type": "string", "maxLength": 260 },
-        "attachmentName": { "type": "string", "maxLength": 180 },
+        "previewText": { "type": "string", "maxLength": 1000 },
+        "attachmentName": { "type": "string", "maxLength": 800 },
         "createdAtMs": { "type": "integer" },
         "savedAt": { "type": "string", "format": "date-time" }
       },
@@ -498,21 +520,32 @@
     },
     "ChatReportRecord": {
       "title": "ChatReportRecord",
-      "description": "Abuse/content report submitted by a chat member.",
+      "description": "Universal moderation report submitted by any user for administrator review and final decision.",
       "type": "object",
       "properties": {
         "reportId": { "type": "string", "maxLength": 128 },
+        "reportType": { "type": "string", "enum": ["message", "file", "user", "room", "other"] },
         "reporterUid": { "type": "string", "maxLength": 128 },
+        "reporterName": { "type": "string", "maxLength": 60 },
         "chatId": { "type": "string", "maxLength": 128 },
         "messageId": { "type": "string", "maxLength": 128 },
+        "roomId": { "type": "string", "maxLength": 128 },
         "reportedUid": { "type": "string", "maxLength": 128 },
+        "reportedName": { "type": "string", "maxLength": 60 },
         "fileId": { "type": "string", "maxLength": 128 },
+        "targetLabel": { "type": "string", "maxLength": 150 },
+        "evidenceExcerpt": { "type": "string", "maxLength": 1050 },
         "reason": { "type": "string", "maxLength": 120 },
-        "details": { "type": "string", "maxLength": 500 },
-        "status": { "type": "string", "enum": ["pending", "reviewed"] },
+        "details": { "type": "string", "maxLength": 850 },
+        "status": { "type": "string", "enum": ["pending", "under_review", "resolved", "dismissed"] },
+        "adminDecision": { "type": "string", "enum": ["dismissed", "warned", "content_removed", "user_suspended"] },
+        "adminDecisionNote": { "type": "string", "maxLength": 650 },
+        "decidedByUid": { "type": "string", "maxLength": 128 },
+        "decidedByEmail": { "type": "string", "maxLength": 200 },
+        "decidedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["reportId", "reporterUid", "chatId", "messageId", "reportedUid", "reason", "status", "createdAt"]
+      "required": ["reportId", "reportType", "reporterUid", "reason", "status", "createdAt"]
     }
   },
   "firestore": {
@@ -614,15 +647,19 @@
     },
     "/chats/{chatId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
-      "description": "Real-time LIVE CHAT messages"
+      "description": "Real-time encrypted LIVE CHAT messages"
+    },
+    "/chats/{chatId}/e2e_keys/{uid}": {
+      "schema": { "$ref": "#/entities/ChatE2EKey" },
+      "description": "Per-member ECDH-wrapped AES-GCM conversation keys"
     },
     "/chats/{chatId}/file_manifests/{fileId}": {
       "schema": { "$ref": "#/entities/ChatFileManifest" },
-      "description": "Original quality file manifests"
+      "description": "Opaque encrypted file manifests"
     },
     "/chats/{chatId}/file_chunks/{chunkId}": {
       "schema": { "$ref": "#/entities/ChatFileChunk" },
-      "description": "Lossless file byte chunks"
+      "description": "Encrypted lossless file byte chunks"
     },
     "/chat_presence/{uid}": {
       "schema": { "$ref": "#/entities/ChatPresence" },

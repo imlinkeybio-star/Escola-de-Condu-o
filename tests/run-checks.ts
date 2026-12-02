@@ -17,6 +17,24 @@ import {
   splitBufferIntoChunks,
 } from '../lib/chat-service';
 import { toUserFriendlyError } from '../lib/error-messages';
+import {
+  getAttemptAnswerDocId,
+  getAttemptQuestionDocId,
+  getAttemptResultDocId,
+  normalizePlayAttempt,
+} from '../lib/competition-utils';
+import {
+  E2E_PREFIX,
+  decryptBytesE2E,
+  decryptTextE2E,
+  encryptBytesE2E,
+  encryptTextE2E,
+  ensureUserE2EIdentity,
+  generateChatSymmetricKey,
+  isEncryptedBytesChunk,
+  unwrapChatKeyForMember,
+  wrapChatKeyForMember,
+} from '../lib/chat-e2ee';
 
 async function run() {
   // 1) Ad Duration Hardening Checks (Part 1)
@@ -163,6 +181,73 @@ async function run() {
 
   const cleanMsg = 'O código do Google Authenticator está incorreto.';
   assert.equal(toUserFriendlyError(cleanMsg), cleanMsg);
+
+  // 6) Multi-Game Replay Document IDs & Attempt Normalization
+  assert.equal(normalizePlayAttempt(undefined), 1);
+  assert.equal(normalizePlayAttempt(0), 1);
+  assert.equal(normalizePlayAttempt(-3), 1);
+  assert.equal(normalizePlayAttempt(2.5), 1);
+  assert.equal(normalizePlayAttempt(2), 2);
+  assert.equal(normalizePlayAttempt(7), 7);
+
+  assert.equal(getAttemptQuestionDocId('u1', 3, 1), 'u1_3');
+  assert.equal(getAttemptQuestionDocId('u1', 3, undefined), 'u1_3');
+  assert.equal(getAttemptQuestionDocId('u1', 3, 2), 'u1_r2_3');
+  assert.equal(getAttemptAnswerDocId(3, 'u1', 1), '3_u1');
+  assert.equal(getAttemptAnswerDocId(3, 'u1', 2), '3_r2_u1');
+  assert.equal(getAttemptResultDocId('sala_1', 'u1', 1), 'sala_1_u1');
+  assert.equal(getAttemptResultDocId('sala_1', 'u1', 3), 'sala_1_u1_r3');
+
+  // 7) LIVE CHAT End-to-End Encryption (ECDH P-256 + AES-256-GCM)
+  const alice = await ensureUserE2EIdentity('alice_test_uid');
+  const bob = await ensureUserE2EIdentity('bob_test_uid');
+  assert.equal(typeof alice.publicKeyJwk, 'string');
+  assert.equal(typeof bob.publicKeyJwk, 'string');
+
+  const chatId = buildDirectChatId(alice.uid, bob.uid);
+  const roomKey = await generateChatSymmetricKey();
+  const wrappedForBob = await wrapChatKeyForMember({
+    chatKey: roomKey,
+    senderIdentity: alice,
+    recipientPublicKeyJwk: bob.publicKeyJwk,
+    chatId,
+  });
+
+  const unwrappedByBob = await unwrapChatKeyForMember({
+    recipientIdentity: bob,
+    senderPubJwk: wrappedForBob.senderPubJwk,
+    iv: wrappedForBob.iv,
+    wrappedKeyB64: wrappedForBob.wrappedKeyB64,
+    chatId,
+  });
+
+  // Wrong room context must fail key unwrapping
+  await assert.rejects(() =>
+    unwrapChatKeyForMember({
+      recipientIdentity: bob,
+      senderPubJwk: wrappedForBob.senderPubJwk,
+      iv: wrappedForBob.iv,
+      wrappedKeyB64: wrappedForBob.wrappedKeyB64,
+      chatId: 'wrong_chat_context',
+    })
+  );
+
+  const secretSms = 'Olá! Este conteúdo confidencial nunca deve ser legível na base de dados.';
+  const cipherSms = await encryptTextE2E(roomKey, secretSms);
+  assert.equal(cipherSms.startsWith(E2E_PREFIX), true);
+  assert.equal(cipherSms.includes('confidencial'), false);
+
+  const decryptedSms = await decryptTextE2E(unwrappedByBob, cipherSms);
+  assert.equal(decryptedSms, secretSms);
+
+  const lockedWithoutKey = await decryptTextE2E(null, cipherSms);
+  assert.equal(lockedWithoutKey.startsWith('🔒'), true);
+
+  const secretBinary = new Uint8Array([1, 2, 3, 4, 5, 99, 128, 250, 255]);
+  const cipherBinary = await encryptBytesE2E(roomKey, secretBinary);
+  assert.equal(isEncryptedBytesChunk(cipherBinary), true);
+  const plainBinary = await decryptBytesE2E(unwrappedByBob, cipherBinary);
+  assert.deepEqual(Array.from(plainBinary), Array.from(secretBinary));
 
   console.log('ALL UNIT CHECKS PASSED');
 }

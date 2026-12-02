@@ -222,7 +222,8 @@ service cloud.firestore {
           'uid', 'roomId', 'displayName', 'photoURL', 'score', 'correctCount',
           'wrongCount', 'lastScoredQuestionIndex', 'status', 'currentQuestionIndex',
           'questionsGenerated', 'questionStartedAtMs', 'questionEndsAtMs',
-          'questionEndsAt', 'roundToken', 'finishedAt', 'online', 'joinedAt', 'lastActiveAt'
+          'questionEndsAt', 'roundToken', 'playAttempt', 'completedGames',
+          'finishedAt', 'online', 'joinedAt', 'lastActiveAt'
         ])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.roomId is string && data.roomId == roomId && isValidId(data.roomId)
@@ -239,6 +240,8 @@ service cloud.firestore {
         && (!('questionEndsAtMs' in data) || (data.questionEndsAtMs is int && data.questionEndsAtMs >= 0))
         && (!('questionEndsAt' in data) || (data.questionEndsAt is timestamp))
         && (!('roundToken' in data) || (data.roundToken is string && data.roundToken.size() <= 512))
+        && (!('playAttempt' in data) || (data.playAttempt is int && data.playAttempt >= 1 && data.playAttempt <= 1000))
+        && (!('completedGames' in data) || (data.completedGames is int && data.completedGames >= 0 && data.completedGames <= 1000))
         && (!('finishedAt' in data) || (data.finishedAt is timestamp))
         && data.online is bool
         && data.joinedAt is timestamp
@@ -251,11 +254,12 @@ service cloud.firestore {
           'difficulty', 'signType', 'sealedPayload', 'answerCommitment', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'roomId', 'uid', 'questionIndex', 'questionText', 'options', 'category',
+          'roomId', 'uid', 'playAttempt', 'questionIndex', 'questionText', 'options', 'category',
           'difficulty', 'signType', 'sealedPayload', 'answerCommitment', 'createdAt'
         ])
         && data.roomId is string && data.roomId == roomId && isValidId(data.roomId)
         && (!('uid' in data) || (data.uid is string && isValidId(data.uid)))
+        && (!('playAttempt' in data) || (data.playAttempt is int && data.playAttempt >= 1 && data.playAttempt <= 1000))
         && data.questionIndex is int && data.questionIndex >= 0 && data.questionIndex < 50
         && data.questionText is string && data.questionText.size() >= 2 && data.questionText.size() <= 1000
         && data.options is list && data.options.size() == 4
@@ -271,8 +275,9 @@ service cloud.firestore {
 
     function isValidRoomAnswer(data, roomId) {
       return data.keys().hasAll(['roomId', 'questionIndex', 'uid', 'displayName', 'selectedIndex', 'submittedAt'])
-        && data.keys().hasOnly(['roomId', 'questionIndex', 'uid', 'displayName', 'selectedIndex', 'submittedAt'])
+        && data.keys().hasOnly(['roomId', 'playAttempt', 'questionIndex', 'uid', 'displayName', 'selectedIndex', 'submittedAt'])
         && data.roomId is string && data.roomId == roomId && isValidId(data.roomId)
+        && (!('playAttempt' in data) || (data.playAttempt is int && data.playAttempt >= 1 && data.playAttempt <= 1000))
         && data.questionIndex is int && data.questionIndex >= 0 && data.questionIndex < 50
         && data.uid is string && data.uid == request.auth.uid && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60
@@ -286,11 +291,12 @@ service cloud.firestore {
           'legalReference', 'revealProof', 'revealedAt'
         ])
         && data.keys().hasOnly([
-          'roomId', 'uid', 'questionIndex', 'correctIndex', 'explanation',
+          'roomId', 'uid', 'playAttempt', 'questionIndex', 'correctIndex', 'explanation',
           'legalReference', 'revealProof', 'revealedAt'
         ])
         && data.roomId is string && data.roomId == roomId && isValidId(data.roomId)
         && (!('uid' in data) || (data.uid is string && isValidId(data.uid)))
+        && (!('playAttempt' in data) || (data.playAttempt is int && data.playAttempt >= 1 && data.playAttempt <= 1000))
         && data.questionIndex is int && data.questionIndex >= 0 && data.questionIndex < 50
         && data.correctIndex is int && data.correctIndex >= 0 && data.correctIndex <= 3
         && data.explanation is string && data.explanation.size() >= 5 && data.explanation.size() <= 1500
@@ -302,9 +308,12 @@ service cloud.firestore {
     function isValidPlayerScoreStep(roomId, uid, inc, ex) {
       let room = get(/databases/$(database)/documents/rooms/$(roomId)).data;
       let qIdx = ex.currentQuestionIndex;
-      let revealedPath = /databases/$(database)/documents/rooms/$(roomId)/player_revealed/$(uid + '_' + string(qIdx));
+      let att = ('playAttempt' in ex && ex.playAttempt is int) ? ex.playAttempt : 1;
+      let rDoc = att <= 1 ? (uid + '_' + string(qIdx)) : (uid + '_r' + string(att) + '_' + string(qIdx));
+      let aDoc = att <= 1 ? (string(qIdx) + '_' + uid) : (string(qIdx) + '_r' + string(att) + '_' + uid);
+      let revealedPath = /databases/$(database)/documents/rooms/$(roomId)/player_revealed/$(rDoc);
       let revealed = get(revealedPath).data;
-      let ansPath = /databases/$(database)/documents/rooms/$(roomId)/answers/$(string(qIdx) + '_' + uid);
+      let ansPath = /databases/$(database)/documents/rooms/$(roomId)/answers/$(aDoc);
       let isCorrect = exists(ansPath) && get(ansPath).data.selectedIndex == revealed.correctIndex;
       return room.status != 'FINISHED'
         && (!('finishedCount' in room) || room.finishedCount < 100)
@@ -319,6 +328,37 @@ service cloud.firestore {
             ? (inc.score == ex.score + room.pointsPerCorrect && inc.correctCount == ex.correctCount + 1 && inc.wrongCount == ex.wrongCount)
             : (inc.score == ex.score && inc.correctCount == ex.correctCount && inc.wrongCount == ex.wrongCount + 1)
         );
+    }
+
+    function isValidAttemptQuestionDocId(data, qDocId) {
+      let att = ('playAttempt' in data && data.playAttempt is int) ? data.playAttempt : 1;
+      return qDocId == (att <= 1
+        ? (request.auth.uid + '_' + string(data.questionIndex))
+        : (request.auth.uid + '_r' + string(att) + '_' + string(data.questionIndex)));
+    }
+
+    function isValidAttemptAnswerId(roomId, data, answerId) {
+      let att = ('playAttempt' in data && data.playAttempt is int) ? data.playAttempt : 1;
+      let part = get(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid)).data;
+      let partAtt = ('playAttempt' in part && part.playAttempt is int) ? part.playAttempt : 1;
+      return att == partAtt
+        && answerId == (att <= 1
+          ? (string(data.questionIndex) + '_' + request.auth.uid)
+          : (string(data.questionIndex) + '_r' + string(att) + '_' + request.auth.uid));
+    }
+
+    function isValidAttemptRevealedDocId(data, rDocId) {
+      let att = ('playAttempt' in data && data.playAttempt is int) ? data.playAttempt : 1;
+      return rDocId == (att <= 1
+        ? (request.auth.uid + '_' + string(data.questionIndex))
+        : (request.auth.uid + '_r' + string(att) + '_' + string(data.questionIndex)));
+    }
+
+    function isValidAttemptResultId(data, resultId) {
+      let att = ('playAttempt' in data && data.playAttempt is int) ? data.playAttempt : 1;
+      return resultId == (att <= 1
+        ? (data.roomId + '_' + request.auth.uid)
+        : (data.roomId + '_' + request.auth.uid + '_r' + string(att)));
     }
 
     function isValidCompetitionArchive(data, competitionId) {
@@ -350,7 +390,7 @@ service cloud.firestore {
           'totalQuestions', 'isWinner', 'isPublic', 'finishedAt'
         ])
         && data.keys().hasOnly([
-          'resultId', 'roomId', 'roomTitle', 'uid', 'displayName', 'score',
+          'resultId', 'roomId', 'roomTitle', 'uid', 'displayName', 'playAttempt', 'score',
           'correctCount', 'wrongCount', 'accuracy', 'rank', 'totalParticipants',
           'totalQuestions', 'isWinner', 'isPublic', 'finishedAt'
         ])
@@ -359,6 +399,7 @@ service cloud.firestore {
         && data.roomTitle is string && data.roomTitle.size() >= 3 && data.roomTitle.size() <= 100
         && data.uid is string && data.uid == request.auth.uid && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60
+        && (!('playAttempt' in data) || (data.playAttempt is int && data.playAttempt >= 1 && data.playAttempt <= 1000))
         && data.score is int && data.score >= 0 && data.score <= 10000
         && data.correctCount is int && data.correctCount >= 0 && data.correctCount <= 100
         && data.wrongCount is int && data.wrongCount >= 0 && data.wrongCount <= 100
@@ -629,7 +670,7 @@ service cloud.firestore {
         && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60
         && (!('senderPhotoURL' in data) || isValidAvatarUrl(data.senderPhotoURL))
         && data.type in ['text', 'image', 'video', 'audio', 'file']
-        && data.text is string && data.text.size() <= 4000
+        && data.text is string && data.text.size() <= 20000
         && (!('replyTo' in data) || data.replyTo is map)
         && (!('forwardedFrom' in data) || data.forwardedFrom is map)
         && (!('reactions' in data) || data.reactions is map)
@@ -680,8 +721,20 @@ service cloud.firestore {
         && data.chatId is string && data.chatId == chatId && isValidId(data.chatId)
         && data.senderUid is string && isValidId(data.senderUid)
         && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 60
-        && data.dataBase64 is string && data.dataBase64.size() <= 750000
+        && data.dataBase64 is string && data.dataBase64.size() <= 780000
         && data.createdAt is timestamp;
+    }
+
+    function isValidChatE2EKey(data, chatId, uid) {
+      return data.keys().hasAll(['uid', 'chatId', 'senderUid', 'senderPubJwk', 'iv', 'wrappedKeyB64', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'chatId', 'senderUid', 'senderPubJwk', 'iv', 'wrappedKeyB64', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.chatId is string && data.chatId == chatId && isValidId(data.chatId)
+        && data.senderUid is string && data.senderUid == request.auth.uid && isValidId(data.senderUid)
+        && data.senderPubJwk is string && data.senderPubJwk.size() >= 20 && data.senderPubJwk.size() <= 1500
+        && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 128
+        && data.wrappedKeyB64 is string && data.wrappedKeyB64.size() >= 16 && data.wrappedKeyB64.size() <= 512
+        && data.updatedAt is timestamp;
     }
 
     function isValidChatPresence(data, uid) {
@@ -693,7 +746,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'online', 'lastSeenAtMs', 'hideOnline', 'hideLastSeen',
           'blockedUids', 'notificationsEnabled', 'groupNotificationsEnabled',
-          'showPreviews', 'updatedAt'
+          'showPreviews', 'e2ePublicKeyJwk', 'updatedAt'
         ])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.online is bool
@@ -704,6 +757,7 @@ service cloud.firestore {
         && data.notificationsEnabled is bool
         && data.groupNotificationsEnabled is bool
         && data.showPreviews is bool
+        && (!('e2ePublicKeyJwk' in data) || (data.e2ePublicKeyJwk is string && data.e2ePublicKeyJwk.size() >= 20 && data.e2ePublicKeyJwk.size() <= 1500))
         && data.updatedAt is timestamp;
     }
 
@@ -723,8 +777,8 @@ service cloud.firestore {
         && data.messageId is string && isValidId(data.messageId)
         && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60
         && data.type in ['text', 'image', 'video', 'audio', 'file']
-        && data.previewText is string && data.previewText.size() >= 1 && data.previewText.size() <= 260
-        && (!('attachmentName' in data) || (data.attachmentName is string && data.attachmentName.size() <= 180))
+        && data.previewText is string && data.previewText.size() >= 1 && data.previewText.size() <= 1000
+        && (!('attachmentName' in data) || (data.attachmentName is string && data.attachmentName.size() <= 800))
         && data.createdAtMs is int && data.createdAtMs >= 0
         && data.savedAt is timestamp;
     }
@@ -753,22 +807,35 @@ service cloud.firestore {
 
     function isValidChatReport(data, reportId) {
       return data.keys().hasAll([
-          'reportId', 'reporterUid', 'chatId', 'messageId', 'reportedUid',
-          'reason', 'status', 'createdAt'
+          'reportId', 'reportType', 'reporterUid', 'reason', 'status', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'reportId', 'reporterUid', 'chatId', 'messageId', 'reportedUid',
-          'fileId', 'reason', 'details', 'status', 'createdAt'
+          'reportId', 'reportType', 'reporterUid', 'reporterName',
+          'chatId', 'messageId', 'roomId', 'reportedUid', 'reportedName',
+          'fileId', 'targetLabel', 'evidenceExcerpt', 'reason', 'details',
+          'status', 'adminDecision', 'adminDecisionNote',
+          'decidedByUid', 'decidedByEmail', 'decidedAt', 'createdAt'
         ])
         && data.reportId is string && data.reportId == reportId && isValidId(data.reportId)
-        && data.reporterUid is string && data.reporterUid == request.auth.uid && isValidId(data.reporterUid)
-        && data.chatId is string && isValidId(data.chatId)
-        && data.messageId is string && isValidId(data.messageId)
-        && data.reportedUid is string && isValidId(data.reportedUid)
+        && data.reportType in ['message', 'file', 'user', 'room', 'other']
+        && data.reporterUid is string && isValidId(data.reporterUid)
+        && (!('reporterName' in data) || (data.reporterName is string && data.reporterName.size() <= 60))
+        && (!('chatId' in data) || (data.chatId is string && isValidId(data.chatId)))
+        && (!('messageId' in data) || (data.messageId is string && isValidId(data.messageId)))
+        && (!('roomId' in data) || (data.roomId is string && isValidId(data.roomId)))
+        && (!('reportedUid' in data) || (data.reportedUid is string && isValidId(data.reportedUid)))
+        && (!('reportedName' in data) || (data.reportedName is string && data.reportedName.size() <= 60))
         && (!('fileId' in data) || (data.fileId is string && isValidId(data.fileId)))
+        && (!('targetLabel' in data) || (data.targetLabel is string && data.targetLabel.size() <= 150))
+        && (!('evidenceExcerpt' in data) || (data.evidenceExcerpt is string && data.evidenceExcerpt.size() <= 1050))
         && data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 120
-        && (!('details' in data) || (data.details is string && data.details.size() <= 500))
-        && data.status in ['pending', 'reviewed']
+        && (!('details' in data) || (data.details is string && data.details.size() <= 850))
+        && data.status in ['pending', 'under_review', 'resolved', 'dismissed']
+        && (!('adminDecision' in data) || data.adminDecision in ['dismissed', 'warned', 'content_removed', 'user_suspended'])
+        && (!('adminDecisionNote' in data) || (data.adminDecisionNote is string && data.adminDecisionNote.size() <= 650))
+        && (!('decidedByUid' in data) || (data.decidedByUid is string && isValidId(data.decidedByUid)))
+        && (!('decidedByEmail' in data) || (data.decidedByEmail is string && data.decidedByEmail.size() <= 200))
+        && (!('decidedAt' in data) || data.decidedAt is timestamp)
         && data.createdAt is timestamp;
     }
 
@@ -963,6 +1030,8 @@ service cloud.firestore {
           && incoming().status == 'WAITING'
           && incoming().currentQuestionIndex == -1
           && incoming().questionsGenerated == false
+          && (!('playAttempt' in incoming()) || incoming().playAttempt == 1)
+          && (!('completedGames' in incoming()) || incoming().completedGames == 0)
           && incoming().joinedAt == request.time
           && incoming().lastActiveAt == request.time
           && exists(/databases/$(database)/documents/rooms/$(roomId))
@@ -981,55 +1050,82 @@ service cloud.firestore {
             isAdmin()
             || (
               isOwner(uid)
-              && existing().status != 'FINISHED'
               && get(/databases/$(database)/documents/rooms/$(roomId)).data.status != 'FINISHED'
               && (
                 !('finishedCount' in get(/databases/$(database)/documents/rooms/$(roomId)).data)
                 || get(/databases/$(database)/documents/rooms/$(roomId)).data.finishedCount < 100
               )
               && (
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'online', 'lastActiveAt', 'lastScoredQuestionIndex', 'questionsGenerated'
-                ])
-                || (
-                  incoming().status == 'PLAYING'
-                  && incoming().questionsGenerated == true
-                  && incoming().currentQuestionIndex >= 0
-                  && incoming().currentQuestionIndex < get(/databases/$(database)/documents/rooms/$(roomId)).data.totalQuestions
+                (
+                  existing().status != 'FINISHED'
                   && (
-                    ((existing().status == 'WAITING' || (existing().status == 'PLAYING' && existing().currentQuestionIndex == 0 && existing().lastScoredQuestionIndex == -1)) && incoming().currentQuestionIndex == 0)
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'online', 'lastActiveAt', 'lastScoredQuestionIndex', 'questionsGenerated'
+                    ])
+                    || (
+                      incoming().status == 'PLAYING'
+                      && incoming().questionsGenerated == true
+                      && incoming().currentQuestionIndex >= 0
+                      && incoming().currentQuestionIndex < get(/databases/$(database)/documents/rooms/$(roomId)).data.totalQuestions
+                      && (
+                        ((existing().status == 'WAITING' || (existing().status == 'PLAYING' && existing().currentQuestionIndex == 0 && existing().lastScoredQuestionIndex == -1)) && incoming().currentQuestionIndex == 0)
+                        || (
+                          existing().status == 'ANSWER_REVEAL'
+                          && incoming().currentQuestionIndex == existing().currentQuestionIndex + 1
+                          && existing().lastScoredQuestionIndex == existing().currentQuestionIndex
+                        )
+                      )
+                      && ('questionEndsAt' in incoming())
+                      && incoming().diff(existing()).affectedKeys().hasOnly([
+                        'status', 'currentQuestionIndex', 'questionsGenerated',
+                        'questionStartedAtMs', 'questionEndsAtMs', 'questionEndsAt',
+                        'roundToken', 'lastActiveAt'
+                      ])
+                    )
+                    || (
+                      isValidPlayerScoreStep(roomId, uid, incoming(), existing())
+                      && incoming().diff(existing()).affectedKeys().hasOnly([
+                        'status', 'score', 'correctCount', 'wrongCount',
+                        'lastScoredQuestionIndex', 'lastActiveAt'
+                      ])
+                    )
                     || (
                       existing().status == 'ANSWER_REVEAL'
-                      && incoming().currentQuestionIndex == existing().currentQuestionIndex + 1
-                      && existing().lastScoredQuestionIndex == existing().currentQuestionIndex
+                      && existing().lastScoredQuestionIndex == get(/databases/$(database)/documents/rooms/$(roomId)).data.totalQuestions - 1
+                      && incoming().status == 'FINISHED'
+                      && ('finishedAt' in incoming())
+                      && incoming().finishedAt == request.time
+                      && incoming().completedGames == (('completedGames' in existing() && existing().completedGames is int ? existing().completedGames : 0) + 1)
+                      && (
+                        ('completedGames' in existing() && existing().completedGames is int && existing().completedGames >= 1)
+                        || getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.finishedCount
+                          == (('finishedCount' in get(/databases/$(database)/documents/rooms/$(roomId)).data
+                            ? get(/databases/$(database)/documents/rooms/$(roomId)).data.finishedCount
+                            : 0) + 1)
+                      )
+                      && incoming().diff(existing()).affectedKeys().hasOnly([
+                        'status', 'completedGames', 'finishedAt', 'lastActiveAt'
+                      ])
                     )
                   )
-                  && ('questionEndsAt' in incoming())
-                  && incoming().diff(existing()).affectedKeys().hasOnly([
-                    'status', 'currentQuestionIndex', 'questionsGenerated',
-                    'questionStartedAtMs', 'questionEndsAtMs', 'questionEndsAt',
-                    'roundToken', 'lastActiveAt'
-                  ])
                 )
                 || (
-                  isValidPlayerScoreStep(roomId, uid, incoming(), existing())
+                  existing().status == 'FINISHED'
+                  && incoming().status == 'PLAYING'
+                  && incoming().questionsGenerated == true
+                  && incoming().currentQuestionIndex == 0
+                  && incoming().lastScoredQuestionIndex == -1
+                  && incoming().score == 0
+                  && incoming().correctCount == 0
+                  && incoming().wrongCount == 0
+                  && ('questionEndsAt' in incoming())
+                  && incoming().playAttempt == (('playAttempt' in existing() && existing().playAttempt is int ? existing().playAttempt : 1) + 1)
+                  && incoming().completedGames >= ('completedGames' in existing() && existing().completedGames is int ? existing().completedGames : 0)
                   && incoming().diff(existing()).affectedKeys().hasOnly([
                     'status', 'score', 'correctCount', 'wrongCount',
-                    'lastScoredQuestionIndex', 'lastActiveAt'
-                  ])
-                )
-                || (
-                  existing().status == 'ANSWER_REVEAL'
-                  && existing().lastScoredQuestionIndex == get(/databases/$(database)/documents/rooms/$(roomId)).data.totalQuestions - 1
-                  && incoming().status == 'FINISHED'
-                  && ('finishedAt' in incoming())
-                  && incoming().finishedAt == request.time
-                  && getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.finishedCount
-                    == (('finishedCount' in get(/databases/$(database)/documents/rooms/$(roomId)).data
-                      ? get(/databases/$(database)/documents/rooms/$(roomId)).data.finishedCount
-                      : 0) + 1)
-                  && incoming().diff(existing()).affectedKeys().hasOnly([
-                    'status', 'finishedAt', 'lastActiveAt'
+                    'lastScoredQuestionIndex', 'currentQuestionIndex', 'questionsGenerated',
+                    'questionStartedAtMs', 'questionEndsAtMs', 'questionEndsAt',
+                    'roundToken', 'playAttempt', 'completedGames', 'lastActiveAt'
                   ])
                 )
               )
@@ -1053,7 +1149,7 @@ service cloud.firestore {
           && isValidRoomQuestion(incoming(), roomId)
           && ('uid' in incoming())
           && incoming().uid == request.auth.uid
-          && qDocId == (request.auth.uid + '_' + string(incoming().questionIndex))
+          && isValidAttemptQuestionDocId(incoming(), qDocId)
           && incoming().createdAt == request.time
           && exists(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid))
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.status != 'FINISHED'
@@ -1071,8 +1167,8 @@ service cloud.firestore {
           && isUserNotDisabled(request.auth.uid)
           && isValidRoomAnswer(incoming(), roomId)
           && incoming().submittedAt == request.time
-          && answerId == (string(incoming().questionIndex) + '_' + request.auth.uid)
           && exists(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid))
+          && isValidAttemptAnswerId(roomId, incoming(), answerId)
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.status != 'FINISHED'
           && (
             !('finishedCount' in get(/databases/$(database)/documents/rooms/$(roomId)).data)
@@ -1100,7 +1196,7 @@ service cloud.firestore {
           && isValidRevealedAnswer(incoming(), roomId)
           && ('uid' in incoming())
           && incoming().uid == request.auth.uid
-          && rDocId == (request.auth.uid + '_' + string(incoming().questionIndex))
+          && isValidAttemptRevealedDocId(incoming(), rDocId)
           && incoming().revealedAt == request.time
           && exists(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid))
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.status != 'FINISHED'
@@ -1132,7 +1228,7 @@ service cloud.firestore {
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || resource.data.isPublic == true || canViewReservedScreens());
       allow create: if isSignedIn() && isValidLongId(resultId)
         && isValidUserResult(incoming(), resultId)
-        && resultId == (incoming().roomId + '_' + request.auth.uid)
+        && isValidAttemptResultId(incoming(), resultId)
         && incoming().finishedAt == request.time
         && exists(/databases/$(database)/documents/rooms/$(incoming().roomId)/participants/$(request.auth.uid))
         && get(/databases/$(database)/documents/rooms/$(incoming().roomId)/participants/$(request.auth.uid)).data.status == 'FINISHED';
@@ -1165,7 +1261,7 @@ service cloud.firestore {
           || (
             isOwner(uid)
             && incoming().points >= existing().points
-            && incoming().points <= existing().points + 500
+            && incoming().points <= existing().points + 5000
             && incoming().gamesPlayed == existing().gamesPlayed + 1
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'displayName', 'photoURL', 'points', 'wins', 'gamesPlayed', 'accuracy', 'updatedAt'
@@ -1202,7 +1298,7 @@ service cloud.firestore {
           || (
             existing().uid == request.auth.uid
             && incoming().points >= existing().points
-            && incoming().points <= existing().points + 500
+            && incoming().points <= existing().points + 5000
             && incoming().gamesPlayed == existing().gamesPlayed + 1
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'displayName', 'photoURL', 'points', 'wins', 'gamesPlayed', 'accuracy', 'updatedAt'
@@ -1224,11 +1320,11 @@ service cloud.firestore {
     }
 
     match /notifications/{notificationId} {
-      allow get: if isSignedIn() && isValidId(notificationId) && (resource == null || existing().uid == request.auth.uid || isBootstrappedAdmin());
+      allow get: if isSignedIn() && isValidId(notificationId) && (resource == null || existing().uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
       allow create: if isSignedIn() && isValidId(notificationId)
         && isValidNotification(incoming())
-        && (incoming().uid == request.auth.uid || isBootstrappedAdmin())
+        && (incoming().uid == request.auth.uid || isAdmin())
         && incoming().createdAt == request.time;
       allow update: if isSignedIn() && isValidId(notificationId)
         && isValidNotification(incoming())
@@ -1236,7 +1332,7 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
-      allow delete: if isSignedIn() && isValidId(notificationId) && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+      allow delete: if isSignedIn() && isValidId(notificationId) && (existing().uid == request.auth.uid || isAdmin());
     }
 
     match /broadcasts/{broadcastId} {
@@ -1406,7 +1502,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isSignedIn() && isValidId(messageId)
-          && isChatMember(chatId)
+          && (isChatMember(chatId) || isAdmin())
           && isValidChatMessage(incoming(), chatId, messageId)
           && incoming().messageId == existing().messageId
           && incoming().chatId == existing().chatId
@@ -1421,16 +1517,37 @@ service cloud.firestore {
               ])
             )
             || (
-              isChatAdmin(chatId)
+              (isChatAdmin(chatId) || isAdmin())
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'text', 'deletedForAll', 'deletedForUids', 'pinned', 'updatedAt'
               ])
             )
-            || incoming().diff(existing()).affectedKeys().hasOnly([
-              'reactions', 'deliveredToUids', 'readByUids', 'deletedForUids', 'pinned', 'updatedAt'
-            ])
+            || (
+              isChatMember(chatId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'reactions', 'deliveredToUids', 'readByUids', 'deletedForUids', 'pinned', 'updatedAt'
+              ])
+            )
           );
         allow delete: if isSignedIn() && isValidId(messageId) && isAdmin();
+      }
+
+      match /e2e_keys/{uid} {
+        allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isChatMember(chatId));
+        allow list: if isSignedIn() && isChatMember(chatId);
+        allow create: if isSignedIn() && isValidId(uid)
+          && isChatMemberOrCreating(chatId)
+          && existsAfter(/databases/$(database)/documents/chats/$(chatId))
+          && uid in getAfter(/databases/$(database)/documents/chats/$(chatId)).data.memberIds
+          && isValidChatE2EKey(incoming(), chatId, uid)
+          && incoming().updatedAt == request.time;
+        allow update: if isSignedIn() && isValidId(uid)
+          && isChatMember(chatId)
+          && uid in get(/databases/$(database)/documents/chats/$(chatId)).data.memberIds
+          && isValidChatE2EKey(incoming(), chatId, uid)
+          && incoming().updatedAt == request.time;
+        allow delete: if isSignedIn() && isValidId(uid)
+          && (isOwner(uid) || isChatAdmin(chatId) || isAdmin());
       }
 
       match /file_manifests/{fileId} {
@@ -1500,10 +1617,22 @@ service cloud.firestore {
       allow list: if isSignedIn()
         && (resource.data.reporterUid == request.auth.uid || canViewReservedScreens());
       allow create: if isSignedIn() && isValidId(reportId)
+        && isUserNotDisabled(request.auth.uid)
         && isValidChatReport(incoming(), reportId)
-        && isChatMember(incoming().chatId)
+        && incoming().reporterUid == request.auth.uid
+        && incoming().status == 'pending'
+        && (!('chatId' in incoming()) || isChatMember(incoming().chatId))
+        && (!('roomId' in incoming()) || exists(/databases/$(database)/documents/rooms/$(incoming().roomId)))
         && incoming().createdAt == request.time;
-      allow update: if isSignedIn() && isValidId(reportId) && isAdmin();
+      allow update: if isSignedIn() && isValidId(reportId)
+        && isAdmin()
+        && isValidChatReport(incoming(), reportId)
+        && incoming().reportId == existing().reportId
+        && incoming().reportType == existing().reportType
+        && incoming().reporterUid == existing().reporterUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().decidedByUid == request.auth.uid
+        && incoming().decidedAt == request.time;
       allow delete: if false;
     }
   }

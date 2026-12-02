@@ -5,15 +5,21 @@ import {
   unsealQuestionAnswer,
   verifyRoundToken,
 } from '@/lib/server/crypto';
+import { getAttemptAnswerDocId, normalizePlayAttempt } from '@/lib/competition-utils';
 import firebaseConfig from '../../../../firebase-applet-config.json';
 
 async function hasSubmittedAnswerInFirestore(params: {
   roomId: string;
   questionIndex: number;
   uid: string;
+  playAttempt: number;
   authHeader: string;
 }): Promise<boolean> {
-  const answerDocId = `${params.questionIndex}_${params.uid}`;
+  const answerDocId = getAttemptAnswerDocId(
+    params.questionIndex,
+    params.uid,
+    params.playAttempt
+  );
   const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/rooms/${encodeURIComponent(params.roomId)}/answers/${encodeURIComponent(answerDocId)}`;
   try {
     const res = await fetch(url, {
@@ -40,6 +46,7 @@ export async function POST(req: NextRequest) {
     const body = (await req.json()) as {
       roomId?: string;
       questionIndex?: number;
+      playAttempt?: number;
       roundToken?: string;
       sealedPayload?: string;
     };
@@ -47,6 +54,7 @@ export async function POST(req: NextRequest) {
     const roomId = typeof body.roomId === 'string' ? body.roomId.trim() : '';
     const questionIndex =
       typeof body.questionIndex === 'number' ? Math.floor(body.questionIndex) : -1;
+    const playAttempt = normalizePlayAttempt(body.playAttempt);
     const roundToken = typeof body.roundToken === 'string' ? body.roundToken : '';
     const sealedPayload =
       typeof body.sealedPayload === 'string' ? body.sealedPayload : '';
@@ -78,6 +86,7 @@ export async function POST(req: NextRequest) {
         roomId,
         questionIndex,
         uid: user.uid,
+        playAttempt,
         authHeader,
       });
       if (!answerExists) {

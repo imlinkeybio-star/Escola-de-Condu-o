@@ -1,9 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseRequest } from '@/lib/server/auth';
-import {
-  generateAngolaDrivingQuestionsWithOpenAI,
-  OpenAIQuestionError,
-} from '@/lib/server/openai';
+import { generateAngolaDrivingQuestions } from '@/lib/server/gemini';
 import { sealQuestionAnswer } from '@/lib/server/crypto';
 import { normalizeLanguageCode } from '@/lib/i18n/types';
 import { toUserFriendlyError } from '@/lib/error-messages';
@@ -26,6 +23,7 @@ export async function POST(req: NextRequest) {
       roomTitle?: string;
       language?: string;
       generationRequestId?: string;
+      previousQuestionPrompts?: unknown[];
     };
 
     const roomId = typeof body.roomId === 'string' ? body.roomId.trim() : '';
@@ -65,17 +63,25 @@ export async function POST(req: NextRequest) {
         ? body.generationRequestId.trim()
         : `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
+    const previousQuestionPrompts = Array.isArray(body.previousQuestionPrompts)
+      ? body.previousQuestionPrompts
+          .map((item) => (typeof item === 'string' ? item.trim().slice(0, 140) : ''))
+          .filter(Boolean)
+          .slice(0, 25)
+      : [];
+
     const language = normalizeLanguageCode(body.language);
     const playerSeed = `${roomId}_${user.uid}_${generationRequestId}`;
 
     const { questions: generated, model } =
-      await generateAngolaDrivingQuestionsWithOpenAI({
+      await generateAngolaDrivingQuestions({
         count,
         difficulty,
         category,
         roomTitle,
         playerSeed,
         language,
+        previousQuestionPrompts,
       });
 
     const sealedQuestions = generated.map((q, questionIndex) => {
@@ -111,23 +117,17 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       questions: sealedQuestions,
-      provider: 'openai',
+      provider: 'gemini',
       model,
       generationRequestId,
     });
   } catch (err) {
     console.error('Erro em /api/ai/generate-questions:', err);
-    if (err instanceof OpenAIQuestionError) {
-      return NextResponse.json(
-        { error: toUserFriendlyError(err.message), code: err.code },
-        { status: err.status }
-      );
-    }
     return NextResponse.json(
       {
         error: toUserFriendlyError(
           err,
-          'Não foi possível gerar as perguntas agora. Tenta novamente dentro de instantes.'
+          'Não foi possível gerar as perguntas com o Gemini agora. Tenta novamente dentro de instantes.'
         ),
       },
       { status: 503 }
